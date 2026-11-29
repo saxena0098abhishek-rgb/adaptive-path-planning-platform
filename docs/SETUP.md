@@ -60,3 +60,27 @@ docker compose up --build
 - OSRM public endpoint is configurable but is not guaranteed for production.
 - AI model weights are optional. Set `MODEL_PATH` to a compatible weight file.
 - CARLA and MATLAB status endpoints report real availability; they do not fabricate connections.
+
+## Vercel Services deployment
+
+The repository uses one Vercel project with a public Next.js frontend service and a public `/api/*` rewrite to the private FastAPI backend service. The backend remains a service under the project and is not assigned a separate public origin.
+
+Required backend environment variables:
+
+- `DATABASE_URL`: a durable PostgreSQL URL, for example `postgresql+psycopg://user:password@host:5432/database`
+- `SECRET_KEY`: a strong production secret
+- `CORS_ORIGINS`: optional comma-separated origins for direct cross-origin access
+- `CORS_ORIGIN_REGEX`: optional regex for preview or custom origins
+- `OSRM_BASE_URL`: optional; defaults to the public OSRM endpoint
+- `MODEL_PATH`: optional; set only if model weights are bundled at that path
+
+Vercel injects the backend and frontend services' deployments automatically. The frontend should use same-origin `/api/v1` URLs; do not set `NEXT_PUBLIC_API_URL` to `localhost` in production.
+
+```bash
+npm install -g vercel
+vercel link
+vercel dev
+vercel --prod
+```
+
+SQLite is supported for local development and tests only. A Vercel backend deployment fails startup when `DATABASE_URL` still points to SQLite, and uploaded detection files are stored in `/tmp/uploads` during Vercel runs.
