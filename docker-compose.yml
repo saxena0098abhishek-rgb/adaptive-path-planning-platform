@@ -1,0 +1,48 @@
+services:
+  db:
+    image: postgis/postgis:16-3.4
+    container_name: app_postgis
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: roadsafety
+      POSTGRES_USER: roadsafety
+      POSTGRES_PASSWORD: roadsafety
+    ports:
+      - "5432:5432"
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+
+  backend:
+    build: ./backend
+    container_name: app_backend
+    depends_on:
+      - db
+    environment:
+      DATABASE_URL: postgresql+psycopg://roadsafety:roadsafety@db:5432/roadsafety
+      CORS_ORIGINS: http://localhost:3000
+      ROUTING_PROVIDER: osrm
+      OSRM_BASE_URL: https://router.project-osrm.org
+      SECRET_KEY: change-me
+      MODEL_PATH: /models/hazard_model.pt
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./backend:/app
+
+  frontend:
+    build: ./frontend
+    container_name: app_frontend
+    environment:
+      NEXT_PUBLIC_API_URL: http://localhost:8000/api/v1
+      NEXT_PUBLIC_WS_URL: ws://localhost:8000/api/v1/ws/navigation
+      NEXT_PUBLIC_APP_NAME: Adaptive Path Planning
+    ports:
+      - "3000:3000"
+    volumes:
+      - ./frontend:/app
+      - /app/node_modules
+    depends_on:
+      - backend
+
+volumes:
+  pg_data:
