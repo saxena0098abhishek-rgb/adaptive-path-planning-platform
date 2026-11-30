@@ -34,6 +34,10 @@ class Settings(BaseSettings):
     warning_speed_factor: float = 2.2
     warning_cooldown_s: int = 30
 
+    def model_post_init(self, __context: object) -> None:
+        if os.getenv("VERCEL") and self.database_url.startswith("sqlite"):
+            raise RuntimeError("DATABASE_URL must use PostgreSQL when deployed on Vercel")
+
     @property
     def cors_origins(self) -> List[str]:
         return [origin.strip() for origin in self.cors_origins_raw.split(",") if origin.strip()]

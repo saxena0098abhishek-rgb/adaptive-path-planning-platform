@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+
 import httpx
 from fastapi import APIRouter
 
@@ -25,6 +27,8 @@ async def check_osrm() -> dict:
 async def integration_status() -> dict:
     return {
         "backend": {"status": "connected", "mode": "serverless" if __import__("os").getenv("VERCEL") else "local"},
+        "supabase": {"status": "connected" if os.getenv("SUPABASE_URL") else "unconfigured", "provider": "Supabase" if os.getenv("SUPABASE_URL") else None},
+        "realtime": {"status": "connected" if os.getenv("SUPABASE_URL") and os.getenv("SUPABASE_ANON_KEY") else "unconfigured", "provider": "Supabase Realtime"},
         "map": {"status": "connected", "provider": "OpenStreetMap"},
         "geocoding": {"status": "connected", "provider": "Nominatim", "detail": "Availability is verified on each search."},
         "routing": await check_osrm(),

@@ -32,8 +32,8 @@ export default function DashboardPage() {
 
   useEffect(() => { void load(); }, []);
 
-  const statusEntries = integrations
-    ? ["backend", "map", "geocoding", "routing", "path_planning", "carla", "matlab", "simulation"]
+  const statusEntries: [string, string | undefined][] = integrations
+    ? ["backend", "supabase", "realtime", "map", "geocoding", "routing", "path_planning", "carla", "matlab", "simulation"]
         .map((key): [string, string | undefined] => [key, (integrations[key] as Record<string, unknown> | undefined)?.status as string | undefined])
     : [];
 

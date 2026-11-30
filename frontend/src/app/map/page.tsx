@@ -8,6 +8,8 @@ import { useGeolocation } from "@/hooks/useGeolocation";
 import { getHazards, planRoute, searchLocations } from "@/lib/api";
 import type { LocationSearchResult } from "@/lib/api";
 import { formatDistance, formatDuration } from "@/lib/utils";
+import { supabaseClient, supabaseConfigured } from "@/lib/supabase";
+import { useRealGPS } from "@/hooks/useRealGPS";
 import type { Hazard, RouteAlternative } from "@/types";
 
 const HISTORY_KEY = "adaptive-path-route-history-v1";
@@ -49,7 +51,17 @@ export default function MapPage() {
   const [simulationSpeed, setSimulationSpeed] = useState(1);
   const [deviation, setDeviation] = useState<{ distance: number; status: "On Path" | "Off Path" }>({ distance: 0, status: "On Path" });
   const [history, setHistory] = useState<Record<string, unknown>[]>([]);
+  const [trackingMode, setTrackingMode] = useState<"real" | "demo">("demo");
+  const [activeTripId, setActiveTripId] = useState<string | null>(null);
+  const [viewerTripId, setViewerTripId] = useState("");
+  const [viewerUserId, setViewerUserId] = useState("");
+  const [sharingStatus, setSharingStatus] = useState("Location sharing is stopped.");
+  const [viewingTripId, setViewingTripId] = useState<string | null>(null);
+  const [remoteLastUpdate, setRemoteLastUpdate] = useState<string | null>(null);
+  const gps = useRealGPS();
   const intervalRef = useRef<number | null>(null);
+  const consecutiveOffRouteRef = useRef(0);
+  const hasReroutedRef = useRef(false);
 
   const geo = useGeolocation();
   const position = useMemo(() => geo.coords ? { lat: geo.coords.latitude, lon: geo.coords.longitude } : null, [geo.coords]);
@@ -145,7 +157,7 @@ export default function MapPage() {
   };
 
   useEffect(() => {
-    if (!playing || !selected || selected.geometry.length < 2) return;
+    if (trackingMode !== "demo" || !playing || !selected || selected.geometry.length < 2) return;
 
     intervalRef.current = window.setInterval(() => {
       setProgress((previous) => {
@@ -174,7 +186,7 @@ export default function MapPage() {
     return () => {
       if (intervalRef.current) window.clearInterval(intervalRef.current);
     };
-  }, [playing, selected, simulationSpeed, obstacles, rerouteRoute]);
+  }, [trackingMode, playing, selected, simulationSpeed, obstacles, rerouteRoute]);
 
   const resetSimulation = () => {
     setPlaying(false);
@@ -202,6 +214,178 @@ export default function MapPage() {
     URL.revokeObjectURL(url);
   };
 
+  const startRealTrip = async () => {
+    if (!supabaseClient || !supabaseConfigured) {
+      setError("Supabase is not configured. Add NEXT_PUBLIC_SUPABASE_URL and NEXT_PUBLIC_SUPABASE_ANON_KEY.");
+      return;
+    }
+    if (!destination) {
+      setError("Select a destination before starting real GPS tracking.");
+      return;
+    }
+
+    const { data: authData, error: authError } = await supabaseClient.auth.signInAnonymously();
+    if (authError) {
+      setError(`Secure trip authentication failed: ${authError.message}`);
+      return;
+    }
+    const ownerId = authData.user?.id;
+    if (!ownerId) {
+      setError("Supabase did not provide an authorized device user.");
+      return;
+    }
+
+    const { data, error: tripError } = await supabaseClient
+      .from("trips")
+      .insert({
+        owner_id: ownerId,
+        start_name: origin?.display_name || "Real GPS origin",
+        destination_name: destination.display_name,
+        start_lat: origin?.lat ?? null,
+        start_lon: origin?.lon ?? null,
+        destination_lat: destination.lat,
+        destination_lon: destination.lon,
+        planned_route: selected ? { alternatives: routes, selected } : null,
+        status: "active",
+        started_at: new Date().toISOString(),
+      })
+      .select("id")
+      .single();
+
+    if (tripError) {
+      setError(`Could not start the secure trip: ${tripError.message}`);
+      return;
+    }
+
+    setActiveTripId(data.id);
+    setSharingStatus("Location sharing is active. Start GPS to send authorized updates.");
+    setError("");
+    gps.start();
+  };
+
+  const stopRealTrip = async () => {
+    gps.stop();
+    if (supabaseClient && activeTripId) {
+      await supabaseClient.from("trips").update({ status: "stopped", ended_at: new Date().toISOString() }).eq("id", activeTripId);
+      await supabaseClient.from("trip_events").insert({ trip_id: activeTripId, event_type: "stop_sharing", metadata: { stopped_at: new Date().toISOString() } });
+    }
+    setActiveTripId(null);
+    setSharingStatus("Location sharing is stopped.");
+  };
+
+  const authorizeViewer = async () => {
+    if (!supabaseClient || !activeTripId) {
+      setError("Start an active trip before authorizing a viewer.");
+      return;
+    }
+    const viewerId = viewerUserId.trim();
+    if (!/^\{?[0-9a-fA-F-]{36}\}?$/.test(viewerId)) {
+      setError("Enter a valid Supabase user UUID for the authorized viewer.");
+      return;
+    }
+    const { error: viewerError } = await supabaseClient.from("trip_viewers").insert({ trip_id: activeTripId, viewer_user_id: viewerId, can_view_locations: true });
+    if (viewerError) setError(viewerError.message); else setSharingStatus("Authorized viewer access added. Sharing remains private.");
+  };
+
+  useEffect(() => {
+    if (trackingMode !== "real" || !gps.reading || !supabaseClient || !activeTripId) return;
+
+    const client = supabaseClient;
+    const reading = gps.reading;
+    void client.auth.getUser().then(({ data }) => {
+      const deviceUserId = data.user?.id;
+      if (!deviceUserId) return;
+
+      void client.from("vehicle_locations").insert({
+        trip_id: activeTripId,
+        device_user_id: deviceUserId,
+        latitude: reading.latitude,
+        longitude: reading.longitude,
+        accuracy_m: reading.accuracy,
+        speed_mps: reading.speed,
+        heading_deg: reading.heading,
+        gps_timestamp: new Date(reading.timestamp).toISOString(),
+      }).then(({ error }) => {
+        if (error) setError(`GPS update could not be shared: ${error.message}`);
+      });
+    });
+
+    setVehiclePosition([reading.latitude, reading.longitude]);
+    setTravelledRoute((existing) => {
+      const nextPoint: [number, number] = [reading.latitude, reading.longitude];
+      if (existing.length && haversine(existing[existing.length - 1], nextPoint) < 3) return existing;
+      return [...existing, nextPoint];
+    });
+  }, [gps.reading, trackingMode, activeTripId]);
+
+  useEffect(() => {
+    if (trackingMode !== "real" || !gps.reading || !selected || !destination) return;
+
+    const point: [number, number] = [gps.reading.latitude, gps.reading.longitude];
+    const plannedRoute = rerouteRoute.length > 1 ? rerouteRoute : selected.geometry;
+    const rawDistance = distanceToRoute(point, plannedRoute);
+    const accuracyAwareThreshold = Math.max(250, gps.reading.accuracy * 1.5);
+
+    if (rawDistance <= accuracyAwareThreshold) {
+      consecutiveOffRouteRef.current = 0;
+      setDeviation({ distance: rawDistance, status: "On Path" });
+      return;
+    }
+
+    consecutiveOffRouteRef.current += 1;
+    setDeviation({ distance: rawDistance, status: "Off Path" });
+
+    if (consecutiveOffRouteRef.current < 3 || hasReroutedRef.current) return;
+
+    hasReroutedRef.current = true;
+    void planRoute({ lat: point[0], lon: point[1] }, { lat: destination.lat, lon: destination.lon })
+      .then((response) => {
+        if (!response.alternatives.length) throw new Error("No real reroute was found.");
+        const reroute = response.alternatives[0];
+        setRerouteRoute(reroute.geometry);
+        setRerouteEvents((events) => [...events, `Real GPS reroute requested at ${point[0].toFixed(6)}, ${point[1].toFixed(6)} · deviation ${Math.round(rawDistance)} m`]);
+        setRoutes((existing) => [reroute, ...existing]);
+        setSelected(reroute);
+
+        if (supabaseClient && activeTripId) {
+          void supabaseClient.from("trip_events").insert({
+            trip_id: activeTripId,
+            event_type: "reroute",
+            metadata: { latitude: point[0], longitude: point[1], deviation_m: rawDistance, provider: response.provider, distance_m: reroute.distance_m, duration_s: reroute.duration_s },
+          });
+        }
+      })
+      .catch((e) => {
+        hasReroutedRef.current = false;
+        setError(e instanceof Error ? e.message : "Real rerouting failed.");
+      });
+  }, [trackingMode, gps.reading, selected, destination, rerouteRoute, activeTripId]);
+
+  useEffect(() => {
+    if (!supabaseClient || !viewingTripId) return;
+
+    const client = supabaseClient;
+    const channel = client
+      .channel(`trip-${viewingTripId}`)
+      .on("postgres_changes", { event: "INSERT", schema: "public", table: "vehicle_locations", filter: `trip_id=eq.${viewingTripId}` }, (payload) => {
+        const row = payload.new as { latitude: number; longitude: number; received_at?: string; gps_timestamp?: string; accuracy_m?: number; speed_mps?: number; heading_deg?: number };
+        setVehiclePosition([row.latitude, row.longitude]);
+        setTravelledRoute((existing) => {
+          const point: [number, number] = [row.latitude, row.longitude];
+          if (existing.length && haversine(existing[existing.length - 1], point) < 3) return existing;
+          return [...existing, point];
+        });
+        setRemoteLastUpdate(row.received_at || row.gps_timestamp || new Date().toISOString());
+        setSharingStatus("Authorized Realtime location stream connected.");
+      })
+      .subscribe((status) => {
+        if (status === "SUBSCRIBED") setSharingStatus("Authorized Realtime location stream connected.");
+        if (status === "CHANNEL_ERROR" || status === "TIMED_OUT") setError("The authorized Realtime location stream failed or timed out.");
+      });
+
+    return () => { void client.removeChannel(channel); };
+  }, [viewingTripId]);
+
   const center: [number, number] = origin ? [origin.lat, origin.lon] : [22.8, 79.0];
 
   return (
@@ -227,6 +411,12 @@ export default function MapPage() {
         </div>
 
         <div className="flex flex-wrap gap-2">
+          <button onClick={() => { setTrackingMode("demo"); gps.stop(); setPlaying(false); }} className={`touch-btn rounded-xl border px-3 py-2 text-sm ${trackingMode === "demo" ? "border-cyan-400 bg-cyan-500/10" : "border-white/15"}`}>DEMO MODE</button>
+          <button onClick={() => { setTrackingMode("real"); setPlaying(false); }} className={`touch-btn rounded-xl border px-3 py-2 text-sm ${trackingMode === "real" ? "border-emerald-400 bg-emerald-500/10" : "border-white/15"}`}>REAL GPS MODE</button>
+          <button onClick={clearRoute} className="touch-btn rounded-xl border border-white/15 px-3 py-2 text-sm">Clear route</button>
+        </div>
+
+        <div className="flex flex-wrap gap-2">
           <button onClick={calculateRoute} disabled={!origin || !destination || loadingRoute} className="touch-btn rounded-xl bg-accent-500 px-4 py-3 font-semibold text-slate-950 disabled:opacity-50">{loadingRoute ? "Planning road route…" : "Plan real route"}</button>
           <button onClick={() => setObstacleMode((value) => !value)} className={`touch-btn rounded-xl border px-3 py-2 text-sm ${obstacleMode ? "border-red-400 bg-red-500/15" : "border-white/15"}`}>{obstacleMode ? "Obstacle placement on" : "Add map obstacle"}</button>
           {obstacles.length ? <button onClick={() => setObstacles([])} className="touch-btn rounded-xl border border-white/15 px-3 py-2 text-sm">Clear obstacles</button> : null}
@@ -240,6 +430,36 @@ export default function MapPage() {
         <div className="panel h-[58vh] min-h-[430px] p-2 md:h-[68vh]"><MapViewDynamic center={center} hazards={hazards} selectedRoute={selected} origin={origin ? [origin.lat, origin.lon] : null} destination={destination ? [destination.lat, destination.lon] : null} vehiclePosition={vehiclePosition} travelledRoute={travelledRoute} rerouteRoute={rerouteRoute} obstacles={obstacles} onMapClick={(lat, lon) => { if (obstacleMode) setObstacles((items) => [...items, { id: crypto.randomUUID?.() || String(Date.now()), lat, lon, label: "DEMO obstacle" }]); }} /></div>
 
         <aside className="space-y-3">
+          {trackingMode === "real" ? (
+            <div className="panel p-4">
+              <h2 className="font-display text-lg">REAL GPS Monitoring</h2>
+              <p className="mt-1 text-xs text-slate-400">{gps.supported ? "Geolocation API available" : "Geolocation API unavailable"}</p>
+              <div className="mt-3 flex flex-wrap gap-2">
+                <button onClick={startRealTrip} disabled={!selected || Boolean(activeTripId)} className="touch-btn rounded-lg bg-emerald-500 px-3 py-2 text-sm font-semibold text-slate-950 disabled:opacity-40">Start Trip + GPS</button>
+                <button onClick={stopRealTrip} disabled={!activeTripId && gps.status === "stopped"} className="touch-btn rounded-lg border border-red-300/30 px-3 py-2 text-sm">Stop Sharing</button>
+              </div>
+              <div className="mt-3 grid grid-cols-2 gap-2 text-xs">
+                <div className="rounded-lg bg-slate-900 p-2"><span className="text-slate-400">GPS status</span><b className="block">{gps.status}</b></div>
+                <div className="rounded-lg bg-slate-900 p-2"><span className="text-slate-400">Accuracy</span><b className="block">{gps.reading ? `±${Math.round(gps.reading.accuracy)} m` : "Unavailable"}</b></div>
+                <div className="rounded-lg bg-slate-900 p-2"><span className="text-slate-400">Latitude</span><b className="block">{gps.reading ? gps.reading.latitude.toFixed(6) : "—"}</b></div>
+                <div className="rounded-lg bg-slate-900 p-2"><span className="text-slate-400">Longitude</span><b className="block">{gps.reading ? gps.reading.longitude.toFixed(6) : "—"}</b></div>
+                <div className="rounded-lg bg-slate-900 p-2"><span className="text-slate-400">Speed</span><b className="block">{gps.reading?.speed == null ? "Not supplied" : `${(gps.reading.speed * 3.6).toFixed(1)} km/h`}</b></div>
+                <div className="rounded-lg bg-slate-900 p-2"><span className="text-slate-400">Heading</span><b className="block">{gps.reading?.heading == null ? "Not supplied" : `${Math.round(gps.reading.heading)}°`}</b></div>
+              </div>
+              <p className="mt-3 text-xs text-slate-400">Last update: {gps.reading ? new Date(gps.reading.timestamp).toLocaleString() : "No GPS reading received"}</p>
+              {gps.error ? <p className="mt-2 rounded-lg border border-amber-400/20 bg-amber-500/10 p-2 text-xs text-amber-200">{gps.error}</p> : null}
+              {gps.stale ? <p className="mt-2 text-xs text-red-300">GPS data stale or no live reading.</p> : null}
+              <p className="mt-3 text-xs text-cyan-300">Trip ID: {activeTripId || "Not started"}</p>
+              <p className="mt-1 text-xs text-slate-400">{sharingStatus}</p>
+              <div className="mt-3 flex gap-2"><input value={viewerUserId} onChange={(e) => setViewerUserId(e.target.value)} placeholder="Authorized viewer Supabase UUID" className="touch-btn min-w-0 flex-1 rounded-lg border border-white/10 bg-surface-700 px-2 py-2 text-xs" /><button onClick={authorizeViewer} className="touch-btn rounded-lg border border-cyan-400/30 px-2 py-2 text-xs">Authorize</button></div>
+              <div className="mt-3 flex gap-2"><input value={viewerTripId} onChange={(e) => setViewerTripId(e.target.value)} placeholder="Trip UUID to monitor" className="touch-btn min-w-0 flex-1 rounded-lg border border-white/10 bg-surface-700 px-2 py-2 text-xs" /><button onClick={() => setViewingTripId(viewerTripId.trim() || null)} className="touch-btn rounded-lg border border-emerald-400/30 px-2 py-2 text-xs">Monitor</button></div>
+              {remoteLastUpdate ? <p className="mt-2 text-xs text-emerald-300">Remote update: {new Date(remoteLastUpdate).toLocaleString()}</p> : null}
+              <div className="mt-3 flex gap-2"><input value={viewerUserId} onChange={(e) => setViewerUserId(e.target.value)} placeholder="Authorized viewer Supabase UUID" className="touch-btn min-w-0 flex-1 rounded-lg border border-white/10 bg-surface-700 px-2 py-2 text-xs" /><button onClick={authorizeViewer} className="touch-btn rounded-lg border border-cyan-400/30 px-2 py-2 text-xs">Authorize</button></div>
+              <div className="mt-3 flex gap-2"><input value={viewerTripId} onChange={(e) => setViewerTripId(e.target.value)} placeholder="Trip UUID to monitor" className="touch-btn min-w-0 flex-1 rounded-lg border border-white/10 bg-surface-700 px-2 py-2 text-xs" /><button onClick={() => setViewingTripId(viewerTripId.trim() || null)} className="touch-btn rounded-lg border border-emerald-400/30 px-2 py-2 text-xs">Monitor</button></div>
+              {remoteLastUpdate ? <p className="mt-2 text-xs text-emerald-300">Remote update: {new Date(remoteLastUpdate).toLocaleString()}</p> : null}
+            </div>
+          ) : null}
+
           <div className="panel p-4">
             <h2 className="font-display text-lg">Simulation vehicle <span className="text-xs text-cyan-300">DEMO</span></h2>
             <div className="mt-3 flex flex-wrap gap-2"><button onClick={() => selected && setPlaying(true)} disabled={!selected || playing} className="touch-btn rounded-lg bg-accent-500 px-3 py-2 text-sm font-semibold text-slate-950 disabled:opacity-40">Start / Resume</button><button onClick={() => setPlaying(false)} className="touch-btn rounded-lg border border-white/15 px-3 py-2 text-sm">Pause</button><button onClick={resetSimulation} className="touch-btn rounded-lg border border-white/15 px-3 py-2 text-sm">Reset</button><button onClick={replay} disabled={!selected} className="touch-btn rounded-lg border border-white/15 px-3 py-2 text-sm disabled:opacity-40">Replay</button></div>
