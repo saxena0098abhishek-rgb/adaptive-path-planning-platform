@@ -11,16 +11,20 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
     app_name: str = "Adaptive Path Planning API"
-    database_url: str = "sqlite+pysqlite:///./app.db"
-    cors_origins_raw: str = Field(
-        default="http://localhost:3000",
-        alias="CORS_ORIGINS",
-    )
-    cors_origin_regex: str | None = Field(default=None, alias="CORS_ORIGIN_REGEX")
+    database_url: str = "sqlite+pysqlite:////tmp/adaptive_path.db" if os.getenv("VERCEL") else "sqlite+pysqlite:///./app.db"
+    cors_origins_raw: str = Field(default="http://localhost:3000", alias="CORS_ORIGINS")
+    cors_origin_regex: str | None = Field(default=r"^https://([a-z0-9-]+\.)?vercel\.app$", alias="CORS_ORIGIN_REGEX")
     secret_key: str = "dev-secret"
 
     routing_provider: str = "osrm"
     osrm_base_url: str = "https://router.project-osrm.org"
+    nominatim_base_url: str = "https://nominatim.openstreetmap.org"
+
+    carla_host: str = "localhost"
+    carla_port: int = 2000
+    carla_timeout_s: float = 0.5
+    matlab_bin: str | None = None
+    matlab_health_url: str | None = None
 
     model_path: str | None = None
     upload_dir: str = "/tmp/uploads" if os.getenv("VERCEL") else "uploads"

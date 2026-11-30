@@ -61,6 +61,14 @@ docker compose up --build
 - AI model weights are optional. Set `MODEL_PATH` to a compatible weight file.
 - CARLA and MATLAB status endpoints report real availability; they do not fabricate connections.
 
+## External service configuration
+
+- `OSRM_BASE_URL` defaults to `https://router.project-osrm.org`; route geometry and travel estimates come from this provider.
+- `NOMINATIM_BASE_URL` defaults to `https://nominatim.openstreetmap.org`; the India map search endpoint is restricted to India.
+- `CARLA_HOST`, `CARLA_PORT`, `CARLA_TIMEOUT_S` and `CARLA_CONTROL_ENABLED` configure real CARLA checks. CARLA status is `unavailable` unless the configured endpoint accepts a connection.
+- `MATLAB_BIN` optionally names a MATLAB executable. `MATLAB_HEALTH_URL` can point to an external MATLAB service health endpoint.
+- Vehicle movement in the navigation and laboratory interfaces is DEMO/SIMULATION MODE. It does not control a real vehicle or claim real Indian-road validation.
+
 ## Vercel Services deployment
 
 The repository uses one Vercel project with a public Next.js frontend service and a public `/api/*` rewrite to the private FastAPI backend service. The backend remains a service under the project and is not assigned a separate public origin.
