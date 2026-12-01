@@ -53,7 +53,9 @@ async def fetch_osrm_routes(origin: tuple[float, float], destination: tuple[floa
 
 
 def _freshness_factor(created_at: datetime) -> float:
-    age = datetime.now(timezone.utc) - created_at
+    if created_at.tzinfo is None:
+        created_at = created_at.replace(tzinfo=timezone.utc)
+    age = datetime.now(timezone.utc) - created_at.astimezone(timezone.utc)
     if age <= timedelta(hours=12):
         return 1.0
     if age <= timedelta(days=2):

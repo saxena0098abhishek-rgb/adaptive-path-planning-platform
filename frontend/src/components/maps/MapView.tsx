@@ -51,10 +51,12 @@ type Props = {
   travelledRoute?: [number, number][];
   rerouteRoute?: [number, number][];
   obstacles?: MapObstacle[];
+  vehicleMode?: "real" | "demo";
+  vehicleStale?: boolean;
   onMapClick?: (lat: number, lon: number) => void;
 };
 
-export function MapView({ center, hazards, selectedRoute, origin, destination, vehiclePosition, travelledRoute = [], rerouteRoute = [], obstacles = [], onMapClick }: Props) {
+export function MapView({ center, hazards, selectedRoute, origin, destination, vehiclePosition, travelledRoute = [], rerouteRoute = [], obstacles = [], vehicleMode = "demo", vehicleStale = false, onMapClick }: Props) {
   const hazardRings = useMemo(() => hazards.slice(0, 120), [hazards]);
   const routePoints = selectedRoute ? selectedRoute.geometry : [];
 
@@ -86,7 +88,7 @@ export function MapView({ center, hazards, selectedRoute, origin, destination, v
 
       {origin ? <Marker position={origin} icon={markerIcon}><Popup>Origin</Popup></Marker> : null}
       {destination ? <Marker position={destination} icon={markerIcon}><Popup>Destination</Popup></Marker> : null}
-      {vehiclePosition ? <Marker position={vehiclePosition} icon={vehicleIcon}><Popup>DEMO vehicle · simulated position</Popup></Marker> : null}
+      {vehiclePosition ? <Marker position={vehiclePosition} icon={vehicleIcon}><Popup>{vehicleMode === "real" ? `REAL GPS vehicle${vehicleStale ? " · stale position" : " · live position"}` : "DEMO vehicle · simulated position"}</Popup></Marker> : null}
     </MapContainer>
   );
 }

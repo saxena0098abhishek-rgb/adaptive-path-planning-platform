@@ -15,22 +15,62 @@ router = APIRouter(prefix="/integrations", tags=["integrations"])
 async def check_osrm() -> dict:
     try:
         async with httpx.AsyncClient(timeout=5.0) as client:
-            response = await client.get(f"{settings.osrm_base_url.rstrip('/')}/status")
+            response = await client.get(
+                f"{settings.osrm_base_url.rstrip('/')}/route/v1/driving/77.5946,12.9716;77.1025,28.7041",
+                params={"overview": "false"},
+            )
             if response.status_code == 200:
-                return {"status": "connected", "provider": "osrm"}
+                data = response.json()
+                if data.get("code") == "Ok":
+                    return {"status": "connected", "provider": "OSRM"}
+    except (httpx.HTTPError, ValueError):
+        pass
+    return {"status": "disconnected", "provider": "OSRM", "detail": "A real test route call did not complete successfully."}
+
+
+async def check_supabase() -> dict:
+    url = os.getenv("SUPABASE_URL")
+    anon_key = os.getenv("SUPABASE_ANON_KEY")
+    if not url or not anon_key:
+        return {"status": "unconfigured", "provider": "Supabase"}
+    try:
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            response = await client.get(
+                f"{url.rstrip('/')}/rest/v1/",
+                headers={"apikey": anon_key, "Authorization": f"Bearer {anon_key}"},
+            )
+            if response.status_code < 500:
+                return {"status": "connected", "provider": "Supabase REST"}
     except httpx.HTTPError:
         pass
-    return {"status": "unknown", "provider": "osrm", "detail": "No authenticated health endpoint available; route calls determine availability."}
+    return {"status": "disconnected", "provider": "Supabase REST", "detail": "Configured endpoint did not respond successfully."}
+
+
+async def check_nominatim() -> dict:
+    try:
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            response = await client.get(
+                f"{settings.nominatim_base_url.rstrip('/')}/search",
+                params={"q": "India Gate, New Delhi", "format": "json", "limit": 1},
+                headers={"User-Agent": "AdaptivePathPlanning/1.0"},
+            )
+            if response.status_code == 200 and isinstance(response.json(), list):
+                return {"status": "connected", "provider": "Nominatim"}
+    except (httpx.HTTPError, ValueError):
+        pass
+    return {"status": "disconnected", "provider": "Nominatim"}
 
 
 @router.get("/status")
 async def integration_status() -> dict:
+    supabase = await check_supabase()
+    nominatim = await check_nominatim()
     return {
-        "backend": {"status": "connected", "mode": "serverless" if __import__("os").getenv("VERCEL") else "local"},
-        "supabase": {"status": "connected" if os.getenv("SUPABASE_URL") else "unconfigured", "provider": "Supabase" if os.getenv("SUPABASE_URL") else None},
-        "realtime": {"status": "connected" if os.getenv("SUPABASE_URL") and os.getenv("SUPABASE_ANON_KEY") else "unconfigured", "provider": "Supabase Realtime"},
-        "map": {"status": "connected", "provider": "OpenStreetMap"},
-        "geocoding": {"status": "connected", "provider": "Nominatim", "detail": "Availability is verified on each search."},
+        "backend": {"status": "connected", "mode": "serverless" if os.getenv("VERCEL") else "local"},
+        "supabase": supabase,
+        "realtime": {"status": supabase["status"] if supabase["status"] in {"connected", "unconfigured", "disconnected"} else "unconfigured", "provider": "Supabase Realtime", "detail": "Realtime availability requires migration and channel subscription testing."},
+        "map": {"status": "connected", "provider": "OpenStreetMap", "detail": "Public tiles are available when the tile service responds."},
+        "geocoding": nominatim,
         "routing": await check_osrm(),
         "path_planning": {"status": "connected", "provider": "OSRM road routing plus local hazard risk scoring"},
         "carla": check_carla_connection(),

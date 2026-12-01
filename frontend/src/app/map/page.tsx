@@ -427,7 +427,7 @@ export default function MapPage() {
       </div>
 
       <div className="grid gap-4 xl:grid-cols-[2fr_360px]">
-        <div className="panel h-[58vh] min-h-[430px] p-2 md:h-[68vh]"><MapViewDynamic center={center} hazards={hazards} selectedRoute={selected} origin={origin ? [origin.lat, origin.lon] : null} destination={destination ? [destination.lat, destination.lon] : null} vehiclePosition={vehiclePosition} travelledRoute={travelledRoute} rerouteRoute={rerouteRoute} obstacles={obstacles} onMapClick={(lat, lon) => { if (obstacleMode) setObstacles((items) => [...items, { id: crypto.randomUUID?.() || String(Date.now()), lat, lon, label: "DEMO obstacle" }]); }} /></div>
+        <div className="panel h-[58vh] min-h-[430px] p-2 md:h-[68vh]"><MapViewDynamic center={center} hazards={hazards} selectedRoute={selected} origin={origin ? [origin.lat, origin.lon] : null} destination={destination ? [destination.lat, destination.lon] : null} vehiclePosition={vehiclePosition} travelledRoute={travelledRoute} rerouteRoute={rerouteRoute} obstacles={obstacles} vehicleMode={trackingMode} vehicleStale={trackingMode === "real" && gps.stale} onMapClick={(lat, lon) => { if (obstacleMode) setObstacles((items) => [...items, { id: crypto.randomUUID?.() || String(Date.now()), lat, lon, label: "DEMO obstacle" }]); }} /></div>
 
         <aside className="space-y-3">
           {trackingMode === "real" ? (
@@ -451,9 +451,6 @@ export default function MapPage() {
               {gps.stale ? <p className="mt-2 text-xs text-red-300">GPS data stale or no live reading.</p> : null}
               <p className="mt-3 text-xs text-cyan-300">Trip ID: {activeTripId || "Not started"}</p>
               <p className="mt-1 text-xs text-slate-400">{sharingStatus}</p>
-              <div className="mt-3 flex gap-2"><input value={viewerUserId} onChange={(e) => setViewerUserId(e.target.value)} placeholder="Authorized viewer Supabase UUID" className="touch-btn min-w-0 flex-1 rounded-lg border border-white/10 bg-surface-700 px-2 py-2 text-xs" /><button onClick={authorizeViewer} className="touch-btn rounded-lg border border-cyan-400/30 px-2 py-2 text-xs">Authorize</button></div>
-              <div className="mt-3 flex gap-2"><input value={viewerTripId} onChange={(e) => setViewerTripId(e.target.value)} placeholder="Trip UUID to monitor" className="touch-btn min-w-0 flex-1 rounded-lg border border-white/10 bg-surface-700 px-2 py-2 text-xs" /><button onClick={() => setViewingTripId(viewerTripId.trim() || null)} className="touch-btn rounded-lg border border-emerald-400/30 px-2 py-2 text-xs">Monitor</button></div>
-              {remoteLastUpdate ? <p className="mt-2 text-xs text-emerald-300">Remote update: {new Date(remoteLastUpdate).toLocaleString()}</p> : null}
               <div className="mt-3 flex gap-2"><input value={viewerUserId} onChange={(e) => setViewerUserId(e.target.value)} placeholder="Authorized viewer Supabase UUID" className="touch-btn min-w-0 flex-1 rounded-lg border border-white/10 bg-surface-700 px-2 py-2 text-xs" /><button onClick={authorizeViewer} className="touch-btn rounded-lg border border-cyan-400/30 px-2 py-2 text-xs">Authorize</button></div>
               <div className="mt-3 flex gap-2"><input value={viewerTripId} onChange={(e) => setViewerTripId(e.target.value)} placeholder="Trip UUID to monitor" className="touch-btn min-w-0 flex-1 rounded-lg border border-white/10 bg-surface-700 px-2 py-2 text-xs" /><button onClick={() => setViewingTripId(viewerTripId.trim() || null)} className="touch-btn rounded-lg border border-emerald-400/30 px-2 py-2 text-xs">Monitor</button></div>
               {remoteLastUpdate ? <p className="mt-2 text-xs text-emerald-300">Remote update: {new Date(remoteLastUpdate).toLocaleString()}</p> : null}

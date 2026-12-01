@@ -51,7 +51,18 @@ async def unhandled_exception_handler(_: Request, exc: Exception) -> JSONRespons
 
 @app.get("/health")
 def health() -> dict:
-    return {"status": "ok", "service": "backend", "database": "configured"}
+    try:
+        with engine.connect() as connection:
+            connection.exec_driver_sql("SELECT 1")
+        database_status = "connected"
+    except Exception:
+        logger.exception("Database health check failed")
+        database_status = "disconnected"
+    return {
+        "status": "ok" if database_status == "connected" else "degraded",
+        "service": "backend",
+        "database": database_status,
+    }
 
 
 @app.get("/api/v1/health")
