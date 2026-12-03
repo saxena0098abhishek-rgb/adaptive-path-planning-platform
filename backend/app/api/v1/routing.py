@@ -6,7 +6,13 @@ from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.db.session import get_db
 from app.schemas.routing import RouteAlternative, RouteRequest, RouteResponse
-from app.services.routing_service import assess_route_risk, decode_polyline, fetch_osrm_routes
+from app.services.routing_service import (
+    RoutingProviderError,
+    RoutingProviderTimeout,
+    assess_route_risk,
+    decode_polyline,
+    fetch_osrm_routes,
+)
 
 router = APIRouter(prefix="/routing", tags=["routing"])
 
@@ -22,8 +28,15 @@ async def plan_route(payload: RouteRequest, db: Session = Depends(get_db)) -> Ro
             destination=(payload.destination.lat, payload.destination.lon),
             alternatives=payload.alternatives,
         )
-    except Exception as exc:  # noqa: BLE001
-        raise HTTPException(status_code=502, detail=f"Routing request failed: {exc}") from exc
+    except RoutingProviderTimeout as exc:
+        raise HTTPException(status_code=504, detail="The road routing provider timed out. Please retry.") from exc
+    except RoutingProviderError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail="The road routing provider is currently unavailable. Please retry.") from exc
+
+    if not raw_routes:
+        raise HTTPException(status_code=404, detail="No drivable route was found for these locations.")
 
     alternatives: list[RouteAlternative] = []
     for route in raw_routes:

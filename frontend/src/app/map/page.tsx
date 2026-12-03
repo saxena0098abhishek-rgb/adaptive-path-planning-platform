@@ -423,7 +423,7 @@ export default function MapPage() {
           <button onClick={exportReport} disabled={!selected} className="touch-btn rounded-xl border border-white/15 px-3 py-2 text-sm disabled:opacity-40">Export JSON</button>
         </div>
         {loadingSearch ? <p className="text-xs text-cyan-300">Searching India…</p> : null}
-        {error ? <p className="rounded-lg border border-red-400/20 bg-red-500/10 p-2 text-sm text-red-200">{error}</p> : null}
+        {error ? <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-red-400/20 bg-red-500/10 p-2 text-sm text-red-200"><p>{error}</p>{origin && destination ? <button onClick={calculateRoute} disabled={loadingRoute} className="touch-btn rounded-lg border border-red-300/30 px-3 py-2 text-xs font-semibold">{loadingRoute ? "Retrying…" : "Retry route"}</button> : null}</div> : null}
       </div>
 
       <div className="grid gap-4 xl:grid-cols-[2fr_360px]">

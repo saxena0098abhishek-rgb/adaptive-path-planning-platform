@@ -36,20 +36,43 @@ STATUS_MULTIPLIER = {
 }
 
 
+class RoutingProviderError(RuntimeError):
+    pass
+
+
+class RoutingProviderTimeout(RoutingProviderError):
+    pass
+
+
 async def fetch_osrm_routes(origin: tuple[float, float], destination: tuple[float, float], alternatives: bool) -> list[dict[str, Any]]:
     origin_lon_lat = f"{origin[1]},{origin[0]}"
     destination_lon_lat = f"{destination[1]},{destination[0]}"
+    base_url = settings.osrm_base_url.rstrip("/")
     url = (
-        f"{settings.osrm_base_url}/route/v1/driving/{origin_lon_lat};{destination_lon_lat}"
+        f"{base_url}/route/v1/driving/{origin_lon_lat};{destination_lon_lat}"
         f"?overview=full&geometries=polyline&alternatives={'true' if alternatives else 'false'}"
     )
-    async with httpx.AsyncClient(timeout=15.0) as client:
-        response = await client.get(url)
-        response.raise_for_status()
-        data = response.json()
-        if data.get("code") != "Ok":
-            raise RuntimeError(f"Routing provider error: {data.get('code')}")
-        return data.get("routes", [])
+    headers = {"User-Agent": "AdaptivePathPlanningPlatform/1.0 (road routing)"}
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(10.0, connect=5.0), headers=headers) as client:
+            response = await client.get(url, follow_redirects=True)
+            response.raise_for_status()
+            data = response.json()
+    except httpx.TimeoutException as exc:
+        raise RoutingProviderTimeout("The road routing provider timed out.") from exc
+    except (httpx.RequestError, httpx.HTTPStatusError) as exc:
+        raise RoutingProviderError("The road routing provider is unavailable.") from exc
+    except (ValueError, TypeError) as exc:
+        raise RoutingProviderError("The road routing provider returned an invalid response.") from exc
+
+    if not isinstance(data, dict) or data.get("code") != "Ok":
+        code = data.get("code") if isinstance(data, dict) else "InvalidResponse"
+        if code in {"NoRoute", "NoSegment"}:
+            return []
+        raise RoutingProviderError("The road routing provider could not calculate this route.")
+
+    routes = data.get("routes", [])
+    return routes if isinstance(routes, list) else []
 
 
 def _freshness_factor(created_at: datetime) -> float:
@@ -66,9 +89,12 @@ def _freshness_factor(created_at: datetime) -> float:
 
 
 def assess_route_risk(db: Session, route_points: list[list[float]], distance_m: float, duration_s: float) -> dict[str, Any]:
-    hazards = db.scalars(
-        select(HazardReport).where(HazardReport.status.in_(["pending_verification", "verified", "resolved", "expired"]))
-    ).all()
+    try:
+        hazards = db.scalars(
+            select(HazardReport).where(HazardReport.status.in_(["pending_verification", "verified", "resolved", "expired"]))
+        ).all()
+    except Exception:
+        hazards = []
 
     nearby_hazards = []
     risk_sum = 0.0

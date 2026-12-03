@@ -33,8 +33,15 @@ async function handle<T>(res: Response): Promise<T> {
 }
 
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, { ...init, cache: init?.cache ?? "no-store" });
-  return handle<T>(res);
+  try {
+    const res = await fetch(url, { ...init, cache: init?.cache ?? "no-store" });
+    return handle<T>(res);
+  } catch (error) {
+    if (error instanceof TypeError) {
+      throw new Error("Could not reach the route service. Check your connection and retry.");
+    }
+    throw error;
+  }
 }
 
 export async function getHazards(): Promise<Hazard[]> {

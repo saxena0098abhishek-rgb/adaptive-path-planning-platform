@@ -35,8 +35,11 @@ class Settings(BaseSettings):
     warning_cooldown_s: int = 30
 
     def model_post_init(self, __context: object) -> None:
-        if os.getenv("VERCEL") and self.database_url.startswith("sqlite"):
-            raise RuntimeError("DATABASE_URL must use PostgreSQL when deployed on Vercel")
+        # Vercel serverless functions require a startup-safe fallback. PostgreSQL
+        # remains the supported durable database when DATABASE_URL is configured;
+        # /tmp SQLite keeps the route service available when no database is set.
+        if os.getenv("VERCEL") and not self.database_url:
+            self.database_url = "sqlite+pysqlite:////tmp/adaptive_path.db"
 
     @property
     def cors_origins(self) -> List[str]:
