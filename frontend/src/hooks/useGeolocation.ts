@@ -21,37 +21,44 @@ export function useGeolocation() {
 
   useEffect(() => {
     let mounted = true;
-    if (typeof navigator === "undefined" || !navigator.permissions) return;
-    navigator.permissions
-      .query({ name: "geolocation" })
-      .then((result) => {
-        if (!mounted) return;
-        setState((s) => ({ ...s, permission: result.state }));
-        result.onchange = () => {
+    if (typeof navigator === "undefined") return;
+
+    if (navigator.permissions) {
+      navigator.permissions
+        .query({ name: "geolocation" })
+        .then((result) => {
+          if (!mounted) return;
           setState((s) => ({ ...s, permission: result.state }));
-        };
-      })
-      .catch(() => undefined);
-    return () => {
-      mounted = false;
-    };
+          result.onchange = () => {
+            setState((s) => ({ ...s, permission: result.state }));
+          };
+        })
+        .catch(() => undefined);
+    }
+
+    return () => { mounted = false; };
   }, []);
 
-  const request = useCallback(() => {
+  const request = useCallback((onSuccess?: (coords: GeolocationCoordinates) => void) => {
     if (!(typeof navigator !== "undefined" && "geolocation" in navigator)) {
-      setState((s) => ({ ...s, error: "Geolocation is not supported on this device." }));
+      setState((s) => ({ ...s, loading: false, permission: "unknown", error: "Geolocation is not supported on this device or browser." }));
       return;
     }
 
     setState((s) => ({ ...s, loading: true, error: null }));
     navigator.geolocation.getCurrentPosition(
       (position) => {
-        setState((s) => ({ ...s, loading: false, coords: position.coords }));
+        setState((s) => ({ ...s, loading: false, permission: "granted", coords: position.coords, error: null }));
+        onSuccess?.(position.coords);
       },
-      (err) => {
-        setState((s) => ({ ...s, loading: false, error: err.message }));
+      (error) => {
+        let message = "The current location could not be obtained.";
+        if (error.code === error.PERMISSION_DENIED) message = "Location permission was denied. Allow location access in browser or device settings and retry.";
+        else if (error.code === error.TIMEOUT) message = "The GPS request timed out. Move outdoors or enable location services, then retry.";
+        else if (error.code === error.POSITION_UNAVAILABLE) message = "Your device could not determine its location. Check GPS/location services and signal.";
+        setState((s) => ({ ...s, loading: false, permission: error.code === error.PERMISSION_DENIED ? "denied" : s.permission, error: message }));
       },
-      { enableHighAccuracy: true, timeout: 12000, maximumAge: 2000 },
+      { enableHighAccuracy: true, timeout: 15000, maximumAge: 2000 },
     );
   }, []);
 

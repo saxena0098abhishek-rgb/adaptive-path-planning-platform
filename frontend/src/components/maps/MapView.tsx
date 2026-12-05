@@ -41,6 +41,20 @@ function MapClick({ onClick }: { onClick?: (lat: number, lon: number) => void })
   return null;
 }
 
+function FollowPosition({ position, mode }: { position?: [number, number] | null; mode: "real" | "demo" }) {
+  const map = useMap();
+  useEffect(() => {
+    if (mode === "real" && position) map.panTo(position, { animate: true, duration: 0.25 });
+  }, [map, mode, position]);
+  return null;
+}
+
+function UpdateCenter({ center }: { center: [number, number] }) {
+  const map = useMap();
+  useEffect(() => { map.setView(center, map.getZoom(), { animate: true }); }, [map, center]);
+  return null;
+}
+
 type Props = {
   center: [number, number];
   hazards: Hazard[];
@@ -53,10 +67,11 @@ type Props = {
   obstacles?: MapObstacle[];
   vehicleMode?: "real" | "demo";
   vehicleStale?: boolean;
+  vehicleAccuracy?: number | null;
   onMapClick?: (lat: number, lon: number) => void;
 };
 
-export function MapView({ center, hazards, selectedRoute, origin, destination, vehiclePosition, travelledRoute = [], rerouteRoute = [], obstacles = [], vehicleMode = "demo", vehicleStale = false, onMapClick }: Props) {
+export function MapView({ center, hazards, selectedRoute, origin, destination, vehiclePosition, travelledRoute = [], rerouteRoute = [], obstacles = [], vehicleMode = "demo", vehicleStale = false, vehicleAccuracy = null, onMapClick }: Props) {
   const hazardRings = useMemo(() => hazards.slice(0, 120), [hazards]);
   const routePoints = selectedRoute ? selectedRoute.geometry : [];
 
@@ -65,6 +80,8 @@ export function MapView({ center, hazards, selectedRoute, origin, destination, v
       <TileLayer attribution="&copy; OpenStreetMap contributors" url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png" />
       <MapClick onClick={onMapClick} />
       <FitRoute points={routePoints} origin={origin} destination={destination} />
+      <FollowPosition position={vehiclePosition} mode={vehicleMode} />
+      <UpdateCenter center={center} />
 
       {hazards.map((hazard) => (
         <Marker key={hazard.id} position={[hazard.latitude, hazard.longitude]} icon={markerIcon}>
@@ -88,7 +105,10 @@ export function MapView({ center, hazards, selectedRoute, origin, destination, v
 
       {origin ? <Marker position={origin} icon={markerIcon}><Popup>Origin</Popup></Marker> : null}
       {destination ? <Marker position={destination} icon={markerIcon}><Popup>Destination</Popup></Marker> : null}
-      {vehiclePosition ? <Marker position={vehiclePosition} icon={vehicleIcon}><Popup>{vehicleMode === "real" ? `REAL GPS vehicle${vehicleStale ? " · stale position" : " · live position"}` : "DEMO vehicle · simulated position"}</Popup></Marker> : null}
+      {vehiclePosition ? <Marker position={vehiclePosition} icon={vehicleIcon}><Popup>{vehicleMode === "real" ? `REAL GPS vehicle${vehicleStale ? " · stale position" : " · live position"}${vehicleAccuracy ? ` · ±${Math.round(vehicleAccuracy)} m` : ""}` : "DEMO vehicle · simulated position"}</Popup></Marker> : null}
+      {vehiclePosition && vehicleMode === "real" && vehicleAccuracy != null && Number.isFinite(vehicleAccuracy) && vehicleAccuracy >= 0 && vehicleAccuracy <= 5000 ? (
+        <Circle center={vehiclePosition} radius={vehicleAccuracy} pathOptions={{ color: "#22d3ee", weight: 1, fillOpacity: 0.08 }} />
+      ) : null}
     </MapContainer>
   );
 }

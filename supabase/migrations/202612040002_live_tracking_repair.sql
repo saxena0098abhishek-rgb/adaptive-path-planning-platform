@@ -1,0 +1,148 @@
+-- Repair migration for live GPS trip tracking.
+-- Uses IF NOT EXISTS and replaces only RLS policies; it does not delete table data.
+
+create extension if not exists pgcrypto;
+
+create table if not exists public.trips (
+  id uuid primary key default gen_random_uuid(),
+  owner_id uuid not null references auth.users(id) on delete cascade,
+  start_name text,
+  destination_name text,
+  start_lat double precision,
+  start_lon double precision,
+  destination_lat double precision,
+  destination_lon double precision,
+  planned_route jsonb,
+  status text not null default 'active' check (status in ('active','stopped','ended','expired')),
+  expires_at timestamptz,
+  created_at timestamptz not null default now(),
+  started_at timestamptz,
+  ended_at timestamptz
+);
+
+create table if not exists public.vehicle_locations (
+  id bigint generated always as identity primary key,
+  trip_id uuid not null references public.trips(id) on delete cascade,
+  device_user_id uuid not null references auth.users(id) on delete cascade,
+  latitude double precision not null check (latitude between -90 and 90),
+  longitude double precision not null check (longitude between -180 and 180),
+  accuracy_m double precision,
+  speed_mps double precision,
+  heading_deg double precision check (heading_deg is null or (heading_deg between 0 and 360)),
+  gps_timestamp timestamptz,
+  received_at timestamptz not null default now()
+);
+
+create table if not exists public.trip_events (
+  id bigint generated always as identity primary key,
+  trip_id uuid not null references public.trips(id) on delete cascade,
+  event_type text not null,
+  metadata jsonb not null default '{}'::jsonb,
+  created_at timestamptz not null default now()
+);
+
+create table if not exists public.trip_viewers (
+  trip_id uuid not null references public.trips(id) on delete cascade,
+  viewer_user_id uuid not null references auth.users(id) on delete cascade,
+  can_view_locations boolean not null default true,
+  created_at timestamptz not null default now(),
+  primary key (trip_id, viewer_user_id)
+);
+
+create index if not exists vehicle_locations_trip_received_idx on public.vehicle_locations(trip_id, received_at desc);
+create index if not exists trip_events_trip_created_idx on public.trip_events(trip_id, created_at desc);
+create index if not exists trips_owner_created_idx on public.trips(owner_id, created_at desc);
+
+alter table public.trips enable row level security;
+alter table public.vehicle_locations enable row level security;
+alter table public.trip_events enable row level security;
+alter table public.trip_viewers enable row level security;
+
+-- Anonymous sign-in users are authenticated users, so they receive auth.uid().
+-- Existing policy names are replaced safely; no data is removed.
+drop policy if exists trip_owner_select on public.trips;
+drop policy if exists trip_owner_insert on public.trips;
+drop policy if exists trip_owner_update on public.trips;
+drop policy if exists trip_owner_delete on public.trips;
+drop policy if exists authorized_trip_viewer_select on public.trips;
+create policy trip_owner_select on public.trips for select using (owner_id = auth.uid());
+create policy trip_owner_insert on public.trips for insert with check (owner_id = auth.uid());
+create policy trip_owner_update on public.trips for update using (owner_id = auth.uid()) with check (owner_id = auth.uid());
+create policy trip_owner_delete on public.trips for delete using (owner_id = auth.uid());
+create policy authorized_trip_viewer_select on public.trips for select using (exists (
+  select 1 from public.trip_viewers v
+  where v.trip_id = id and v.viewer_user_id = auth.uid()
+));
+
+drop policy if exists location_owner_insert on public.vehicle_locations;
+drop policy if exists location_authorized_select on public.vehicle_locations;
+create policy location_owner_insert on public.vehicle_locations for insert with check (
+  device_user_id = auth.uid() and exists (
+    select 1 from public.trips t
+    where t.id = trip_id and t.owner_id = auth.uid() and t.status = 'active'
+  )
+);
+create policy location_authorized_select on public.vehicle_locations for select using (
+  exists (
+    select 1 from public.trips t
+    where t.id = trip_id and (
+      t.owner_id = auth.uid() or exists (
+        select 1 from public.trip_viewers v
+        where v.trip_id = t.id and v.viewer_user_id = auth.uid() and v.can_view_locations
+      )
+    )
+  )
+);
+
+drop policy if exists event_owner_insert on public.trip_events;
+drop policy if exists event_authorized_select on public.trip_events;
+create policy event_owner_insert on public.trip_events for insert with check (
+  exists (select 1 from public.trips t where t.id = trip_id and t.owner_id = auth.uid())
+);
+create policy event_authorized_select on public.trip_events for select using (
+  exists (
+    select 1 from public.trips t
+    where t.id = trip_id and (
+      t.owner_id = auth.uid() or exists (
+        select 1 from public.trip_viewers v
+        where v.trip_id = t.id and v.viewer_user_id = auth.uid()
+      )
+    )
+  )
+);
+
+drop policy if exists trip_owner_manage_viewers on public.trip_viewers;
+drop policy if exists viewer_read_own_access on public.trip_viewers;
+create policy trip_owner_manage_viewers on public.trip_viewers for all using (
+  exists (select 1 from public.trips t where t.id = trip_id and t.owner_id = auth.uid())
+) with check (
+  exists (select 1 from public.trips t where t.id = trip_id and t.owner_id = auth.uid())
+);
+create policy viewer_read_own_access on public.trip_viewers for select using (viewer_user_id = auth.uid());
+
+grant usage on schema public to anon, authenticated;
+grant select, insert, update, delete on public.trips to anon, authenticated;
+grant select, insert on public.vehicle_locations to anon, authenticated;
+grant select, insert on public.trip_events to anon, authenticated;
+grant select, insert, delete on public.trip_viewers to anon, authenticated;
+grant usage, select on all sequences in schema public to anon, authenticated;
+
+-- Add tables to Realtime only when they are not already present.
+do $$
+begin
+  if not exists (
+    select 1 from pg_publication_tables
+    where pubname = 'supabase_realtime' and schemaname = 'public' and tablename = 'vehicle_locations'
+  ) then
+    alter publication supabase_realtime add table public.vehicle_locations;
+  end if;
+
+  if not exists (
+    select 1 from pg_publication_tables
+    where pubname = 'supabase_realtime' and schemaname = 'public' and tablename = 'trips'
+  ) then
+    alter publication supabase_realtime add table public.trips;
+  end if;
+end $$;
+
+notify pgrst, 'reload schema';

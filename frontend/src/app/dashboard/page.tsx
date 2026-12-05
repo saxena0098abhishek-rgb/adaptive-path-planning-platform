@@ -45,7 +45,7 @@ export default function DashboardPage() {
           <StatusPill label={`GPS: ${geo.permission}`} tone={geo.permission === "granted" ? "ok" : geo.permission === "denied" ? "danger" : "warn"} />
           <StatusPill label={geo.coords ? "Location available" : "No location lock"} tone={geo.coords ? "ok" : "warn"} />
           <StatusPill label={geo.summary} tone="neutral" />
-          <button onClick={geo.request} className="touch-btn rounded-xl border border-white/20 px-3 py-2 text-sm">Refresh GPS</button>
+          <button onClick={() => geo.request()} className="touch-btn rounded-xl border border-white/20 px-3 py-2 text-sm">Refresh GPS</button>
           <button onClick={load} disabled={loading} className="touch-btn rounded-xl border border-cyan-400/30 px-3 py-2 text-sm disabled:opacity-40">{loading ? "Checking…" : "Retry status"}</button>
         </div>
       </div>

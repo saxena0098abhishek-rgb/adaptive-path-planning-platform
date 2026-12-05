@@ -62,6 +62,8 @@ export default function MapPage() {
   const intervalRef = useRef<number | null>(null);
   const consecutiveOffRouteRef = useRef(0);
   const hasReroutedRef = useRef(false);
+  const startTripInProgressRef = useRef(false);
+  const pendingGpsRef = useRef<Record<string, unknown>[]>([]);
 
   const geo = useGeolocation();
   const position = useMemo(() => geo.coords ? { lat: geo.coords.latitude, lon: geo.coords.longitude } : null, [geo.coords]);
@@ -215,23 +217,35 @@ export default function MapPage() {
   };
 
   const startRealTrip = async () => {
+    if (activeTripId || startTripInProgressRef.current) return;
+    startTripInProgressRef.current = true;
     if (!supabaseClient || !supabaseConfigured) {
+      startTripInProgressRef.current = false;
       setError("Supabase is not configured. Add NEXT_PUBLIC_SUPABASE_URL and NEXT_PUBLIC_SUPABASE_ANON_KEY.");
       return;
     }
     if (!destination) {
+      startTripInProgressRef.current = false;
       setError("Select a destination before starting real GPS tracking.");
       return;
     }
 
-    const { data: authData, error: authError } = await supabaseClient.auth.signInAnonymously();
-    if (authError) {
-      setError(`Secure trip authentication failed: ${authError.message}`);
-      return;
+    const { data: sessionData } = await supabaseClient.auth.getSession();
+    let ownerId = sessionData.session?.user.id;
+
+    if (!ownerId) {
+      const { data: authData, error: authError } = await supabaseClient.auth.signInAnonymously();
+      if (authError) {
+        setError(`Secure trip authentication failed: ${authError.message}. Enable anonymous sign-in in Supabase Authentication settings if this is a public demo device.`);
+        startTripInProgressRef.current = false;
+        return;
+      }
+      ownerId = authData.user?.id;
     }
-    const ownerId = authData.user?.id;
+
     if (!ownerId) {
       setError("Supabase did not provide an authorized device user.");
+      startTripInProgressRef.current = false;
       return;
     }
 
@@ -254,20 +268,38 @@ export default function MapPage() {
 
     if (tripError) {
       setError(`Could not start the secure trip: ${tripError.message}`);
+      startTripInProgressRef.current = false;
+      return;
+    }
+
+    if (!data?.id) {
+      setError("The trip was created but Supabase did not return a Trip ID.");
+      startTripInProgressRef.current = false;
       return;
     }
 
     setActiveTripId(data.id);
-    setSharingStatus("Location sharing is active. Start GPS to send authorized updates.");
+    startTripInProgressRef.current = false;
+    setSharingStatus(`Location sharing is active. Trip ID: ${data.id}`);
     setError("");
     gps.start();
   };
 
   const stopRealTrip = async () => {
     gps.stop();
+    startTripInProgressRef.current = false;
+    pendingGpsRef.current = [];
     if (supabaseClient && activeTripId) {
-      await supabaseClient.from("trips").update({ status: "stopped", ended_at: new Date().toISOString() }).eq("id", activeTripId);
-      await supabaseClient.from("trip_events").insert({ trip_id: activeTripId, event_type: "stop_sharing", metadata: { stopped_at: new Date().toISOString() } });
+      const { error: tripError } = await supabaseClient
+        .from("trips")
+        .update({ status: "stopped", ended_at: new Date().toISOString() })
+        .eq("id", activeTripId);
+      if (tripError) setError(`Could not stop the trip: ${tripError.message}`);
+
+      const { error: eventError } = await supabaseClient
+        .from("trip_events")
+        .insert({ trip_id: activeTripId, event_type: "stop_sharing", metadata: { stopped_at: new Date().toISOString() } });
+      if (eventError && !tripError) setError(`The trip stopped but the stop event could not be recorded: ${eventError.message}`);
     }
     setActiveTripId(null);
     setSharingStatus("Location sharing is stopped.");
@@ -288,25 +320,36 @@ export default function MapPage() {
   };
 
   useEffect(() => {
-    if (trackingMode !== "real" || !gps.reading || !supabaseClient || !activeTripId) return;
+    if (trackingMode !== "real" || !gps.reading || gps.stale || !supabaseClient || !activeTripId) return;
 
     const client = supabaseClient;
     const reading = gps.reading;
+    const row: Record<string, unknown> = {
+      trip_id: activeTripId,
+      latitude: reading.latitude,
+      longitude: reading.longitude,
+      accuracy_m: Number.isFinite(reading.accuracy) ? reading.accuracy : null,
+      speed_mps: reading.speed,
+      heading_deg: reading.heading,
+      gps_timestamp: new Date(reading.timestamp).toISOString(),
+    };
+
     void client.auth.getUser().then(({ data }) => {
       const deviceUserId = data.user?.id;
       if (!deviceUserId) return;
+      const insertRow = { ...row, device_user_id: deviceUserId };
 
-      void client.from("vehicle_locations").insert({
-        trip_id: activeTripId,
-        device_user_id: deviceUserId,
-        latitude: reading.latitude,
-        longitude: reading.longitude,
-        accuracy_m: reading.accuracy,
-        speed_mps: reading.speed,
-        heading_deg: reading.heading,
-        gps_timestamp: new Date(reading.timestamp).toISOString(),
-      }).then(({ error }) => {
-        if (error) setError(`GPS update could not be shared: ${error.message}`);
+      if (typeof navigator !== "undefined" && !navigator.onLine) {
+        pendingGpsRef.current = [...pendingGpsRef.current, insertRow].slice(-100);
+        setError("You are offline. Fresh GPS positions are queued locally and will be retried while the trip remains active.");
+        return;
+      }
+
+      void client.from("vehicle_locations").insert(insertRow).then(({ error }) => {
+        if (error) {
+          pendingGpsRef.current = [...pendingGpsRef.current, insertRow].slice(-100);
+          setError(`GPS update could not be shared: ${error.message}`);
+        }
       });
     });
 
@@ -316,7 +359,7 @@ export default function MapPage() {
       if (existing.length && haversine(existing[existing.length - 1], nextPoint) < 3) return existing;
       return [...existing, nextPoint];
     });
-  }, [gps.reading, trackingMode, activeTripId]);
+  }, [gps.reading, gps.stale, trackingMode, activeTripId]);
 
   useEffect(() => {
     if (trackingMode !== "real" || !gps.reading || !selected || !destination) return;
@@ -365,25 +408,49 @@ export default function MapPage() {
     if (!supabaseClient || !viewingTripId) return;
 
     const client = supabaseClient;
-    const channel = client
-      .channel(`trip-${viewingTripId}`)
-      .on("postgres_changes", { event: "INSERT", schema: "public", table: "vehicle_locations", filter: `trip_id=eq.${viewingTripId}` }, (payload) => {
-        const row = payload.new as { latitude: number; longitude: number; received_at?: string; gps_timestamp?: string; accuracy_m?: number; speed_mps?: number; heading_deg?: number };
-        setVehiclePosition([row.latitude, row.longitude]);
-        setTravelledRoute((existing) => {
-          const point: [number, number] = [row.latitude, row.longitude];
-          if (existing.length && haversine(existing[existing.length - 1], point) < 3) return existing;
-          return [...existing, point];
-        });
-        setRemoteLastUpdate(row.received_at || row.gps_timestamp || new Date().toISOString());
-        setSharingStatus("Authorized Realtime location stream connected.");
-      })
-      .subscribe((status) => {
-        if (status === "SUBSCRIBED") setSharingStatus("Authorized Realtime location stream connected.");
-        if (status === "CHANNEL_ERROR" || status === "TIMED_OUT") setError("The authorized Realtime location stream failed or timed out.");
+    let channel: ReturnType<typeof client.channel> | null = null;
+    let cancelled = false;
+
+    void client
+      .from("trips")
+      .select("id")
+      .eq("id", viewingTripId)
+      .maybeSingle()
+      .then(({ data, error }) => {
+        if (cancelled) return;
+        if (error) {
+          setError(`Could not verify authorized trip access: ${error.message}`);
+          return;
+        }
+        if (!data) {
+          setError("Trip not found or you are not authorized to view it.");
+          setSharingStatus("Location sharing stopped: unauthorized trip.");
+          return;
+        }
+
+        channel = client
+          .channel(`trip-${viewingTripId}`)
+          .on("postgres_changes", { event: "INSERT", schema: "public", table: "vehicle_locations", filter: `trip_id=eq.${viewingTripId}` }, (payload) => {
+            const row = payload.new as { latitude: number; longitude: number; received_at?: string; gps_timestamp?: string; accuracy_m?: number; speed_mps?: number; heading_deg?: number };
+            setVehiclePosition([row.latitude, row.longitude]);
+            setTravelledRoute((existing) => {
+              const point: [number, number] = [row.latitude, row.longitude];
+              if (existing.length && haversine(existing[existing.length - 1], point) < 3) return existing;
+              return [...existing, point];
+            });
+            setRemoteLastUpdate(row.received_at || row.gps_timestamp || new Date().toISOString());
+            setSharingStatus("Authorized Realtime location stream connected.");
+          })
+          .subscribe((status) => {
+            if (status === "SUBSCRIBED") setSharingStatus("Authorized Realtime location stream connected.");
+            if (status === "CHANNEL_ERROR" || status === "TIMED_OUT") setError("The authorized Realtime location stream failed or timed out.");
+          });
       });
 
-    return () => { void client.removeChannel(channel); };
+    return () => {
+      cancelled = true;
+      if (channel) void client.removeChannel(channel);
+    };
   }, [viewingTripId]);
 
   const center: [number, number] = origin ? [origin.lat, origin.lon] : [22.8, 79.0];
@@ -399,7 +466,7 @@ export default function MapPage() {
         <div className="grid gap-3 lg:grid-cols-2">
           <div className="relative">
             <label className="mb-1 block text-xs text-slate-400">Starting location</label>
-            <div className="flex gap-2"><input value={originQuery} onChange={(e) => { setOriginQuery(e.target.value); void search(e.target.value, "origin"); }} placeholder="Bengaluru, Mysuru, railway station…" className="touch-btn min-w-0 flex-1 rounded-xl border border-white/10 bg-surface-700 p-3" /><button onClick={() => position && setOrigin({ name: "Current location", display_name: "Current GPS location", lat: position.lat, lon: position.lon })} className="touch-btn rounded-xl border border-accent-400/30 px-3 text-xs">Use GPS</button></div>
+            <div className="flex gap-2"><input value={originQuery} onChange={(e) => { setOriginQuery(e.target.value); void search(e.target.value, "origin"); }} placeholder="Bengaluru, Mysuru, railway station…" className="touch-btn min-w-0 flex-1 rounded-xl border border-white/10 bg-surface-700 p-3" /><button onClick={() => geo.request((coords) => { const next = { name: "Current location", display_name: "Current GPS location", lat: coords.latitude, lon: coords.longitude }; setOrigin(next); setOriginQuery(next.display_name); if (trackingMode === "real") setVehiclePosition([coords.latitude, coords.longitude]); })} disabled={geo.loading} className="touch-btn rounded-xl border border-accent-400/30 px-3 text-xs disabled:opacity-50">{geo.loading ? "Locating…" : "Use GPS"}</button></div>
             {originResults.length ? <div className="absolute z-[1000] mt-1 max-h-56 w-full overflow-auto rounded-xl border border-white/10 bg-slate-950 p-1 shadow-xl">{originResults.map((item) => <button key={`${item.lat}-${item.lon}`} onClick={() => { setOrigin(item); setOriginQuery(item.display_name); setOriginResults([]); }} className="block w-full rounded-lg p-2 text-left text-xs hover:bg-slate-800"><b>{item.name}</b><br /><span className="text-slate-400">{item.display_name}</span></button>)}</div> : null}
           </div>
 
@@ -427,7 +494,7 @@ export default function MapPage() {
       </div>
 
       <div className="grid gap-4 xl:grid-cols-[2fr_360px]">
-        <div className="panel h-[58vh] min-h-[430px] p-2 md:h-[68vh]"><MapViewDynamic center={center} hazards={hazards} selectedRoute={selected} origin={origin ? [origin.lat, origin.lon] : null} destination={destination ? [destination.lat, destination.lon] : null} vehiclePosition={vehiclePosition} travelledRoute={travelledRoute} rerouteRoute={rerouteRoute} obstacles={obstacles} vehicleMode={trackingMode} vehicleStale={trackingMode === "real" && gps.stale} onMapClick={(lat, lon) => { if (obstacleMode) setObstacles((items) => [...items, { id: crypto.randomUUID?.() || String(Date.now()), lat, lon, label: "DEMO obstacle" }]); }} /></div>
+        <div className="panel h-[58vh] min-h-[430px] p-2 md:h-[68vh]"><MapViewDynamic center={center} hazards={hazards} selectedRoute={selected} origin={origin ? [origin.lat, origin.lon] : null} destination={destination ? [destination.lat, destination.lon] : null} vehiclePosition={vehiclePosition} travelledRoute={travelledRoute} rerouteRoute={rerouteRoute} obstacles={obstacles} vehicleMode={trackingMode} vehicleStale={trackingMode === "real" && gps.stale} vehicleAccuracy={trackingMode === "real" ? gps.reading?.accuracy ?? null : null} onMapClick={(lat, lon) => { if (obstacleMode) setObstacles((items) => [...items, { id: crypto.randomUUID?.() || String(Date.now()), lat, lon, label: "DEMO obstacle" }]); }} /></div>
 
         <aside className="space-y-3">
           {trackingMode === "real" ? (
@@ -447,7 +514,7 @@ export default function MapPage() {
                 <div className="rounded-lg bg-slate-900 p-2"><span className="text-slate-400">Heading</span><b className="block">{gps.reading?.heading == null ? "Not supplied" : `${Math.round(gps.reading.heading)}°`}</b></div>
               </div>
               <p className="mt-3 text-xs text-slate-400">Last update: {gps.reading ? new Date(gps.reading.timestamp).toLocaleString() : "No GPS reading received"}</p>
-              {gps.error ? <p className="mt-2 rounded-lg border border-amber-400/20 bg-amber-500/10 p-2 text-xs text-amber-200">{gps.error}</p> : null}
+              {gps.error ? <p className="mt-2 rounded-lg border border-amber-400/20 bg-amber-500/10 p-2 text-xs text-amber-200">{gps.error}</p> : geo.error ? <p className="mt-2 rounded-lg border border-amber-400/20 bg-amber-500/10 p-2 text-xs text-amber-200">{geo.error}</p> : null}
               {gps.stale ? <p className="mt-2 text-xs text-red-300">GPS data stale or no live reading.</p> : null}
               <p className="mt-3 text-xs text-cyan-300">Trip ID: {activeTripId || "Not started"}</p>
               <p className="mt-1 text-xs text-slate-400">{sharingStatus}</p>
