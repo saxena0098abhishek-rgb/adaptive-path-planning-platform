@@ -268,10 +268,19 @@ export default function MapPage() {
       return;
     }
 
+    const activeSession = (await supabaseClient.auth.getSession()).data.session;
+    const jwtUserId = activeSession?.access_token ? jwtSubject(activeSession.access_token) : null;
+    if (!activeSession || jwtUserId !== verifiedUserData.user.id) {
+      setError(`Supabase JWT identity mismatch: session=${activeSession?.user.id || "none"}, jwt=${jwtUserId || "none"}, verified=${verifiedUserData.user.id}`);
+      startTripInProgressRef.current = false;
+      return;
+    }
+
+    ownerId = verifiedUserData.user.id;
+
     const { data, error: tripError } = await supabaseClient
       .from("trips")
       .insert({
-        owner_id: ownerId,
         start_name: origin?.display_name || "Real GPS origin",
         destination_name: destination.display_name,
         start_lat: origin?.lat ?? null,
@@ -564,4 +573,16 @@ export default function MapPage() {
       </div>
     </section>
   );
+}
+
+function jwtSubject(accessToken: string): string | null {
+  try {
+    const encodedPayload = accessToken.split(".")[1];
+    if (!encodedPayload) return null;
+    const base64 = encodedPayload.replace(/-/g, "+").replace(/_/g, "/");
+    const payload = JSON.parse(atob(base64));
+    return typeof payload.sub === "string" ? payload.sub : null;
+  } catch {
+    return null;
+  }
 }
