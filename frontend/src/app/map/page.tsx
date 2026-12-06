@@ -240,18 +240,18 @@ export default function MapPage() {
         return;
       }
 
-      const { error: authError } = await supabaseClient.auth.signInAnonymously();
+      const { data: anonymousAuthData, error: authError } = await supabaseClient.auth.signInAnonymously();
       if (authError) {
         setError(`Secure trip authentication failed: ${authError.message}. Enable anonymous sign-in in Supabase Authentication settings if this is a public demo device.`);
         startTripInProgressRef.current = false;
         return;
       }
 
-      const { data: verifiedSessionData, error: verifiedSessionError } = await supabaseClient.auth.getSession();
-      ownerId = verifiedSessionData.session?.user.id;
+      const signedInUserId = anonymousAuthData.session?.user.id;
+      ownerId = signedInUserId;
 
       if (!ownerId) {
-        setError(`Supabase authentication did not establish a session: ${verifiedSessionError?.message || "No authenticated identity returned"}`);
+        setError("Supabase anonymous sign-in did not return an authenticated session.");
         startTripInProgressRef.current = false;
         return;
       }
