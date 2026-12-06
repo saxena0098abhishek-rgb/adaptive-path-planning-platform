@@ -230,21 +230,40 @@ export default function MapPage() {
       return;
     }
 
-    const { data: sessionData } = await supabaseClient.auth.getSession();
+    const { data: sessionData, error: sessionError } = await supabaseClient.auth.getSession();
     let ownerId = sessionData.session?.user.id;
 
     if (!ownerId) {
-      const { data: authData, error: authError } = await supabaseClient.auth.signInAnonymously();
+      if (sessionError) {
+        setError(`Could not read the current Supabase session: ${sessionError.message}`);
+        startTripInProgressRef.current = false;
+        return;
+      }
+
+      const { error: authError } = await supabaseClient.auth.signInAnonymously();
       if (authError) {
         setError(`Secure trip authentication failed: ${authError.message}. Enable anonymous sign-in in Supabase Authentication settings if this is a public demo device.`);
         startTripInProgressRef.current = false;
         return;
       }
-      ownerId = authData.user?.id;
+
+      const { data: verifiedSessionData, error: verifiedSessionError } = await supabaseClient.auth.getSession();
+      ownerId = verifiedSessionData.session?.user.id;
+
+      if (!ownerId) {
+        setError(`Supabase authentication did not establish a session: ${verifiedSessionError?.message || "No authenticated identity returned"}`);
+        startTripInProgressRef.current = false;
+        return;
+      }
+    } else if (sessionError) {
+      setError(`Could not verify the current Supabase session: ${sessionError.message}`);
+      startTripInProgressRef.current = false;
+      return;
     }
 
-    if (!ownerId) {
-      setError("Supabase did not provide an authorized device user.");
+    const { data: verifiedUserData, error: verifiedUserError } = await supabaseClient.auth.getUser();
+    if (verifiedUserError || verifiedUserData.user?.id !== ownerId) {
+      setError(`Supabase authentication identity mismatch: ${verifiedUserError?.message || `session=${ownerId}, verified=${verifiedUserData.user?.id || "none"}`}`);
       startTripInProgressRef.current = false;
       return;
     }
@@ -267,7 +286,11 @@ export default function MapPage() {
       .single();
 
     if (tripError) {
-      setError(`Could not start the secure trip: ${tripError.message}`);
+      if (tripError.message.includes("row-level security policy") || tripError.code === "42501") {
+        setError(`Could not start the secure trip: the authenticated owner ID was rejected by Supabase RLS. Confirm the trips INSERT policy allows authenticated owner_id = auth.uid(). Database error: ${tripError.message}`);
+      } else {
+        setError(`Could not start the secure trip: ${tripError.message}`);
+      }
       startTripInProgressRef.current = false;
       return;
     }
