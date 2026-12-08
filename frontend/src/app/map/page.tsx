@@ -281,6 +281,7 @@ export default function MapPage() {
     const { data, error: tripError } = await supabaseClient
       .from("trips")
       .insert({
+        owner_id: ownerId,
         start_name: origin?.display_name || "Real GPS origin",
         destination_name: destination.display_name,
         start_lat: origin?.lat ?? null,
