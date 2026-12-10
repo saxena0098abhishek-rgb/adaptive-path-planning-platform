@@ -261,6 +261,15 @@ export default function MapPage() {
       return;
     }
 
+    const refreshed = await supabaseClient.auth.refreshSession();
+    if (refreshed.error || !refreshed.data.session) {
+      setError(`Could not refresh the Supabase session before starting the trip: ${refreshed.error?.message || "no active session returned"}`);
+      startTripInProgressRef.current = false;
+      return;
+    }
+
+    ownerId = refreshed.data.session.user.id;
+
     const { data: verifiedUserData, error: verifiedUserError } = await supabaseClient.auth.getUser();
     if (verifiedUserError || verifiedUserData.user?.id !== ownerId) {
       setError(`Supabase authentication identity mismatch: ${verifiedUserError?.message || `session=${ownerId}, verified=${verifiedUserData.user?.id || "none"}`}`);
@@ -268,15 +277,31 @@ export default function MapPage() {
       return;
     }
 
-    const activeSession = (await supabaseClient.auth.getSession()).data.session;
-    const jwtUserId = activeSession?.access_token ? jwtSubject(activeSession.access_token) : null;
-    if (!activeSession || jwtUserId !== verifiedUserData.user.id) {
-      setError(`Supabase JWT identity mismatch: session=${activeSession?.user.id || "none"}, jwt=${jwtUserId || "none"}, verified=${verifiedUserData.user.id}`);
+    const {
+      data: { session: activeSession },
+      error: activeSessionError
+    } = await supabaseClient.auth.getSession();
+
+    const sessionUserId = activeSession?.user?.id ?? null;
+    const verifiedUserId = verifiedUserData?.user?.id ?? null;
+
+    // Debug information
+    console.log("SESSION USER ID:", sessionUserId);
+    console.log("VERIFIED USER ID:", verifiedUserId);
+    console.log("SESSION ERROR:", activeSessionError);
+    console.log("UUID MATCH:", sessionUserId === verifiedUserId);
+
+    if (
+      activeSessionError ||
+      !sessionUserId ||
+      sessionUserId !== verifiedUserId
+    ) {
+      setError("Supabase user identity mismatch. Please log in again.");
       startTripInProgressRef.current = false;
       return;
     }
 
-    ownerId = verifiedUserData.user.id;
+    ownerId = sessionUserId;
 
     const { data, error: tripError } = await supabaseClient
       .from("trips")
@@ -574,16 +599,4 @@ export default function MapPage() {
       </div>
     </section>
   );
-}
-
-function jwtSubject(accessToken: string): string | null {
-  try {
-    const encodedPayload = accessToken.split(".")[1];
-    if (!encodedPayload) return null;
-    const base64 = encodedPayload.replace(/-/g, "+").replace(/_/g, "/");
-    const payload = JSON.parse(atob(base64));
-    return typeof payload.sub === "string" ? payload.sub : null;
-  } catch {
-    return null;
-  }
 }

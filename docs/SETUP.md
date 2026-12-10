@@ -92,3 +92,16 @@ vercel --prod
 ```
 
 SQLite is supported for local development and tests only. A Vercel backend deployment fails startup when `DATABASE_URL` still points to SQLite, and uploaded detection files are stored in `/tmp/uploads` during Vercel runs.
+
+## Supabase live tracking
+
+Apply all SQL migrations in `supabase/migrations/` to the linked Supabase project, in filename order:
+
+```bash
+supabase link --project-ref <project-ref>
+supabase db push
+```
+
+Enable **Anonymous sign-in** in Supabase Authentication settings. The frontend uses the authenticated anonymous identity as `trips.owner_id`; RLS requires `owner_id = auth.uid()` for inserts.
+
+After changing auth or RLS settings, sign out and start the trip again so the browser obtains a fresh JWT.
