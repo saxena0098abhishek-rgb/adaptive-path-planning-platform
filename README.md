@@ -6,6 +6,6 @@ Independent full-stack implementation for road-safety navigation and autonomous-
 - Frontend: Next.js 15, React, TypeScript, Tailwind, Leaflet, PWA
 - Backend: FastAPI, SQLAlchemy, Alembic, WebSockets
 - Database: PostgreSQL + PostGIS
-- AI/CV: OpenCV, PyTorch-compatible inference interface
+- AI/CV: Ultralytics YOLO inference for still images and live camera frames (weights configured separately)
 
 See `docs/SETUP.md` for full setup.

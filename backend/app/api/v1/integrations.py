@@ -29,18 +29,31 @@ async def check_osrm() -> dict:
 
 
 async def check_supabase() -> dict:
-    url = os.getenv("SUPABASE_URL")
-    anon_key = os.getenv("SUPABASE_ANON_KEY")
-    if not url or not anon_key:
+    url = (
+        os.getenv("SUPABASE_URL")
+        or os.getenv("NEXT_PUBLIC_SUPABASE_URL")
+    )
+    key = (
+        os.getenv("SUPABASE_PUBLISHABLE_KEY")
+        or os.getenv("SUPABASE_ANON_KEY")
+        or os.getenv("NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY")
+        or os.getenv("NEXT_PUBLIC_SUPABASE_ANON_KEY")
+    )
+    if not url or not key:
         return {"status": "unconfigured", "provider": "Supabase"}
     try:
         async with httpx.AsyncClient(timeout=5.0) as client:
             response = await client.get(
                 f"{url.rstrip('/')}/rest/v1/",
-                headers={"apikey": anon_key, "Authorization": f"Bearer {anon_key}"},
+                headers={"apikey": key, "Authorization": f"Bearer {key}"},
             )
-            if response.status_code < 500:
+            if 200 <= response.status_code < 400:
                 return {"status": "connected", "provider": "Supabase REST"}
+            return {
+                "status": "disconnected",
+                "provider": "Supabase REST",
+                "detail": f"Supabase REST endpoint returned HTTP {response.status_code}.",
+            }
     except httpx.HTTPError:
         pass
     return {"status": "disconnected", "provider": "Supabase REST", "detail": "Configured endpoint did not respond successfully."}
@@ -65,6 +78,11 @@ async def check_nominatim() -> dict:
 async def integration_status() -> dict:
     supabase = await check_supabase()
     nominatim = await check_nominatim()
+    carla = check_carla_connection()
+    matlab = check_matlab_available()
+    carla["control_enabled"] = os.getenv("CARLA_CONTROL_ENABLED", "").lower() == "true"
+    carla["real_vehicle_control"] = carla["control_enabled"] and carla["connected"]
+    matlab["real_model_execution"] = matlab["status"] in {"connected", "available"}
     return {
         "backend": {"status": "connected", "mode": "serverless" if os.getenv("VERCEL") else "local"},
         "supabase": supabase,
@@ -73,7 +91,7 @@ async def integration_status() -> dict:
         "geocoding": nominatim,
         "routing": await check_osrm(),
         "path_planning": {"status": "connected", "provider": "OSRM road routing plus local hazard risk scoring"},
-        "carla": check_carla_connection(),
-        "matlab": check_matlab_available(),
-        "simulation": {"status": "demo_mode", "mode": "DEMO/SIMULATION MODE", "real_vehicle_control": False},
+        "carla": carla,
+        "matlab": matlab,
+        "simulation": {"status": "demo_mode", "mode": "DEMO/SIMULATION MODE", "real_sensor_input": False, "real_vehicle_control": False, "engine": "synthetic deterministic local A*"},
     }

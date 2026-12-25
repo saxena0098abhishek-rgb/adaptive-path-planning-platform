@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { MapViewDynamic } from "@/components/maps/MapViewDynamic";
 import type { MapObstacle } from "@/components/maps/MapView";
@@ -11,8 +11,10 @@ import { formatDistance, formatDuration } from "@/lib/utils";
 import { supabaseClient, supabaseConfigured } from "@/lib/supabase";
 import { useRealGPS } from "@/hooks/useRealGPS";
 import type { Hazard, RouteAlternative } from "@/types";
+import { analyzeRouteHazards, chooseSaferAlternative, countConfirmedHazardsOnRoute, isValidHazard } from "@/lib/route-hazards";
 
 const HISTORY_KEY = "adaptive-path-route-history-v1";
+const GPS_QUEUE_KEY = "adaptive-path-gps-retry-v1";
 
 function haversine(a: [number, number], b: [number, number]) {
   const rad = Math.PI / 180;
@@ -29,6 +31,7 @@ function distanceToRoute(point: [number, number], route: [number, number][]) {
 
 export default function MapPage() {
   const [hazards, setHazards] = useState<Hazard[]>([]);
+  const [invalidHazardCount, setInvalidHazardCount] = useState(0);
   const [originQuery, setOriginQuery] = useState("");
   const [destinationQuery, setDestinationQuery] = useState("");
   const [origin, setOrigin] = useState<LocationSearchResult | null>(null);
@@ -44,6 +47,8 @@ export default function MapPage() {
   const [obstacleMode, setObstacleMode] = useState(false);
   const [rerouteRoute, setRerouteRoute] = useState<[number, number][]>([]);
   const [rerouteEvents, setRerouteEvents] = useState<string[]>([]);
+  const [routeChangeNotice, setRouteChangeNotice] = useState("");
+  const [isHazardReplanning, setIsHazardReplanning] = useState(false);
   const [vehiclePosition, setVehiclePosition] = useState<[number, number] | null>(null);
   const [travelledRoute, setTravelledRoute] = useState<[number, number][]>([]);
   const [progress, setProgress] = useState(0);
@@ -59,24 +64,162 @@ export default function MapPage() {
   const [viewingTripId, setViewingTripId] = useState<string | null>(null);
   const [remoteLastUpdate, setRemoteLastUpdate] = useState<string | null>(null);
   const gps = useRealGPS();
+  const geo = useGeolocation();
+  const position = useMemo(() => geo.coords ? { lat: geo.coords.latitude, lon: geo.coords.longitude } : null, [geo.coords]);
   const intervalRef = useRef<number | null>(null);
   const consecutiveOffRouteRef = useRef(0);
   const hasReroutedRef = useRef(false);
+  const hazardReplanKeyRef = useRef("");
+  const hazardReplanInProgressRef = useRef(false);
   const startTripInProgressRef = useRef(false);
   const pendingGpsRef = useRef<Record<string, unknown>[]>([]);
 
-  const geo = useGeolocation();
-  const position = useMemo(() => geo.coords ? { lat: geo.coords.latitude, lon: geo.coords.longitude } : null, [geo.coords]);
+  const persistGpsQueue = useCallback((rows: Record<string, unknown>[]) => {
+    pendingGpsRef.current = rows;
+    try {
+      localStorage.setItem(GPS_QUEUE_KEY, JSON.stringify(rows));
+    } catch {
+      // Keep the in-memory queue even if storage is unavailable.
+    }
+  }, []);
 
+  const queueGpsRow = useCallback((row: Record<string, unknown>) => {
+    persistGpsQueue([...pendingGpsRef.current, row].slice(-100));
+  }, [persistGpsQueue]);
+
+  // Restore persisted state once on mount; queue persistence helpers are stable callbacks.
   useEffect(() => {
-    void getHazards().then(setHazards).catch((e) => setError(e.message));
+    let active = true;
+    const refreshHazards = () => {
+      void getHazards({ limit: 500 }).then((items) => {
+        if (!active) return;
+        if (!Array.isArray(items)) {
+          setHazards([]);
+          setInvalidHazardCount(1);
+          return;
+        }
+        const validItems = items.filter(isValidHazard);
+        setInvalidHazardCount(items.length - validItems.length);
+        setHazards(validItems.filter((hazard) => !hazard.duplicate_of_id && ["pending_verification", "verified"].includes(hazard.status)));
+      }).catch((e) => {
+        if (active) setError(e instanceof Error ? e.message : "Could not refresh road hazards.");
+      });
+    };
+    refreshHazards();
+    const interval = window.setInterval(refreshHazards, 30000);
+    window.addEventListener("focus", refreshHazards);
+    window.addEventListener("online", refreshHazards);
     try {
       const stored = JSON.parse(localStorage.getItem(HISTORY_KEY) || "[]") as Record<string, unknown>[];
       setHistory(stored);
     } catch {
       setHistory([]);
     }
-  }, []);
+    try {
+      const queued = JSON.parse(localStorage.getItem(GPS_QUEUE_KEY) || "[]") as Record<string, unknown>[];
+      if (Array.isArray(queued)) persistGpsQueue(queued.slice(-100));
+    } catch {
+      persistGpsQueue([]);
+    }
+    return () => {
+      active = false;
+      window.clearInterval(interval);
+      window.removeEventListener("focus", refreshHazards);
+      window.removeEventListener("online", refreshHazards);
+    };
+  }, [persistGpsQueue]);
+
+  const routeHazardAnalysis = useMemo(() => {
+    if (trackingMode !== "real" || !gps.reading || gps.stale || !selected) return null;
+    return analyzeRouteHazards(
+      [gps.reading.latitude, gps.reading.longitude],
+      gps.reading.accuracy,
+      selected.geometry,
+      hazards,
+    );
+  }, [trackingMode, gps.reading, gps.stale, selected, hazards]);
+
+  const replanForRouteHazards = useCallback(async (affected: Hazard[]) => {
+    if (hazardReplanInProgressRef.current) return;
+    if (!gps.reading || gps.stale || !destination) {
+      setRouteChangeNotice("A route hazard was identified, but a fresh GPS position or destination is unavailable. Replanning was not attempted.");
+      return;
+    }
+
+    hazardReplanInProgressRef.current = true;
+    setIsHazardReplanning(true);
+    const currentPoint: [number, number] = [gps.reading.latitude, gps.reading.longitude];
+    try {
+      const response = await planRoute({ lat: currentPoint[0], lon: currentPoint[1] }, { lat: destination.lat, lon: destination.lon });
+      const saferRoute = chooseSaferAlternative(response.alternatives, hazards);
+      if (!saferRoute) {
+        setRouteChangeNotice("A route hazard affects the current path, but the routing service returned no usable alternative. Continue cautiously on the displayed route.");
+        return;
+      }
+
+      const verifiedCount = countConfirmedHazardsOnRoute(saferRoute, hazards);
+      setRerouteRoute(saferRoute.geometry);
+      setRerouteEvents((events) => [...events, `Hazard-aware route recalculated from live GPS at ${currentPoint[0].toFixed(6)}, ${currentPoint[1].toFixed(6)} · ${affected.length} route hazard${affected.length === 1 ? "" : "s"} detected · ${response.provider}`]);
+      setRouteChangeNotice(verifiedCount === 0
+        ? `Warning: a safer alternative is shown in orange, from your current GPS position. It avoids currently confirmed hazards; unreported or newly changed road conditions may remain.`
+        : `Warning: no returned alternative avoids all confirmed hazards. The orange route has the fewest confirmed hazards (${verifiedCount}) among available routes; continue cautiously.`);
+      if (supabaseClient && activeTripId) {
+        void supabaseClient.from("trip_events").insert({
+          trip_id: activeTripId,
+          event_type: "hazard_reroute",
+          metadata: { latitude: currentPoint[0], longitude: currentPoint[1], hazard_ids: affected.map((hazard) => hazard.id), provider: response.provider, verified_hazards_on_route: verifiedCount },
+        });
+      }
+    } catch (e) {
+      setRouteChangeNotice(e instanceof Error
+        ? `A route hazard affects the current path, but an alternative route is unavailable: ${e.message}`
+        : "A route hazard affects the current path, but an alternative route is unavailable.");
+    } finally {
+      hazardReplanInProgressRef.current = false;
+      setIsHazardReplanning(false);
+    }
+  }, [gps.reading, gps.stale, destination, hazards, activeTripId]);
+
+  useEffect(() => {
+    const affected = routeHazardAnalysis?.affectedHazards ?? [];
+    if (!affected.length || !selected || !destination) {
+      if (!affected.length) hazardReplanKeyRef.current = "";
+      return;
+    }
+
+    const route = selected.geometry;
+    const key = `${affected.map((hazard) => hazard.id).sort((a, b) => a - b).join(",")}:${destination.lat}:${destination.lon}:${route.length}:${route[0]?.join(",")}:${route[route.length - 1]?.join(",")}`;
+    if (hazardReplanKeyRef.current === key) return;
+    hazardReplanKeyRef.current = key;
+    void replanForRouteHazards(affected);
+  }, [routeHazardAnalysis, selected, destination, replanForRouteHazards]);
+
+  useEffect(() => {
+    const client = supabaseClient;
+    if (!client || typeof navigator === "undefined" || !navigator.onLine || pendingGpsRef.current.length === 0) return;
+
+    let cancelled = false;
+    const flushQueue = async () => {
+      const queue = [...pendingGpsRef.current];
+      if (!queue.length) return;
+      const { error } = await client.from("vehicle_locations").insert(queue);
+      if (!cancelled && !error) {
+        persistGpsQueue([]);
+        setSharingStatus((status) => status.startsWith("Location sharing") ? "Queued GPS positions were synchronized." : status);
+      }
+    };
+
+    void flushQueue();
+    const interval = window.setInterval(() => {
+      if (navigator.onLine) void flushQueue();
+    }, 15000);
+    window.addEventListener("online", flushQueue);
+    return () => {
+      cancelled = true;
+      window.clearInterval(interval);
+      window.removeEventListener("online", flushQueue);
+    };
+  }, [activeTripId, persistGpsQueue]);
 
   useEffect(() => {
     if (!position || origin) return;
@@ -109,11 +252,14 @@ export default function MapPage() {
     setError("");
     setRerouteRoute([]);
     setRerouteEvents([]);
+    setRouteChangeNotice("");
+    hazardReplanKeyRef.current = "";
     try {
       const response = await planRoute({ lat: origin.lat, lon: origin.lon }, { lat: destination.lat, lon: destination.lon });
-      if (!response.alternatives.length) throw new Error("No drivable route was found for these locations.");
+      const safestRoute = chooseSaferAlternative(response.alternatives, hazards);
+      if (!safestRoute) throw new Error("No usable drivable route was returned for these locations.");
       setRoutes(response.alternatives);
-      setSelected(response.alternatives[0]);
+      setSelected(safestRoute);
       setProgress(0);
       setVehiclePosition([origin.lat, origin.lon]);
       setTravelledRoute([[origin.lat, origin.lon]]);
@@ -125,8 +271,8 @@ export default function MapPage() {
         destination: destination.display_name,
         origin_coordinates: [origin.lat, origin.lon],
         destination_coordinates: [destination.lat, destination.lon],
-        distance_m: response.alternatives[0].distance_m,
-        duration_s: response.alternatives[0].duration_s,
+        distance_m: safestRoute.distance_m,
+        duration_s: safestRoute.duration_s,
         provider: response.provider,
         mode: "REAL ROAD ROUTE",
       };
@@ -154,6 +300,8 @@ export default function MapPage() {
     setTravelledRoute([]);
     setRerouteRoute([]);
     setRerouteEvents([]);
+    setRouteChangeNotice("");
+    hazardReplanKeyRef.current = "";
     setProgress(0);
     setError("");
   };
@@ -285,12 +433,6 @@ export default function MapPage() {
     const sessionUserId = activeSession?.user?.id ?? null;
     const verifiedUserId = verifiedUserData?.user?.id ?? null;
 
-    // Debug information
-    console.log("SESSION USER ID:", sessionUserId);
-    console.log("VERIFIED USER ID:", verifiedUserId);
-    console.log("SESSION ERROR:", activeSessionError);
-    console.log("UUID MATCH:", sessionUserId === verifiedUserId);
-
     if (
       activeSessionError ||
       !sessionUserId ||
@@ -303,26 +445,37 @@ export default function MapPage() {
 
     ownerId = sessionUserId;
 
-    const { data, error: tripError } = await supabaseClient
+    const tripPayload = {
+      start_name: origin?.display_name || "Real GPS origin",
+      destination_name: destination.display_name,
+      start_lat: origin?.lat ?? null,
+      start_lon: origin?.lon ?? null,
+      destination_lat: destination.lat,
+      destination_lon: destination.lon,
+      planned_route: selected ? { alternatives: routes, selected } : null,
+      status: "active",
+      started_at: new Date().toISOString(),
+    };
+
+    let tripResult = await supabaseClient
       .from("trips")
-      .insert({
-        owner_id: ownerId,
-        start_name: origin?.display_name || "Real GPS origin",
-        destination_name: destination.display_name,
-        start_lat: origin?.lat ?? null,
-        start_lon: origin?.lon ?? null,
-        destination_lat: destination.lat,
-        destination_lon: destination.lon,
-        planned_route: selected ? { alternatives: routes, selected } : null,
-        status: "active",
-        started_at: new Date().toISOString(),
-      })
-      .select("id")
+      .insert(tripPayload)
+      .select("id, owner_id")
       .single();
+
+    if (tripResult.error && (tripResult.error.message.includes("owner_id") || tripResult.error.code === "23502")) {
+      tripResult = await supabaseClient
+        .from("trips")
+        .insert({ owner_id: ownerId, ...tripPayload })
+        .select("id, owner_id")
+        .single();
+    }
+
+    const { data, error: tripError } = tripResult;
 
     if (tripError) {
       if (tripError.message.includes("row-level security policy") || tripError.code === "42501") {
-        setError(`Could not start the secure trip: the authenticated owner ID was rejected by Supabase RLS. Confirm the trips INSERT policy allows authenticated owner_id = auth.uid(). Database error: ${tripError.message}`);
+        setError(`Could not start the secure trip: Supabase rejected trip ownership (RLS). Apply supabase/migrations/202612050011_trip_insert_identity_working.sql in the Supabase SQL editor, then refresh this page. Database error: ${tripError.message}`);
       } else {
         setError(`Could not start the secure trip: ${tripError.message}`);
       }
@@ -330,8 +483,8 @@ export default function MapPage() {
       return;
     }
 
-    if (!data?.id) {
-      setError("The trip was created but Supabase did not return a Trip ID.");
+    if (data?.owner_id && data.owner_id !== ownerId) {
+      setError(`Could not start the secure trip: Supabase created an owner ID that differs from the authenticated user (${ownerId} != ${data.owner_id}).`);
       startTripInProgressRef.current = false;
       return;
     }
@@ -346,7 +499,7 @@ export default function MapPage() {
   const stopRealTrip = async () => {
     gps.stop();
     startTripInProgressRef.current = false;
-    pendingGpsRef.current = [];
+    // pendingGpsRef.current = [];
     if (supabaseClient && activeTripId) {
       const { error: tripError } = await supabaseClient
         .from("trips")
@@ -378,10 +531,19 @@ export default function MapPage() {
   };
 
   useEffect(() => {
-    if (trackingMode !== "real" || !gps.reading || gps.stale || !supabaseClient || !activeTripId) return;
+    if (trackingMode !== "real" || !gps.reading) return;
+
+    const reading = gps.reading;
+    setVehiclePosition([reading.latitude, reading.longitude]);
+    setTravelledRoute((existing) => {
+      const nextPoint: [number, number] = [reading.latitude, reading.longitude];
+      if (existing.length && haversine(existing[existing.length - 1], nextPoint) < 3) return existing;
+      return [...existing, nextPoint];
+    });
+
+    if (gps.stale || !supabaseClient || !activeTripId) return;
 
     const client = supabaseClient;
-    const reading = gps.reading;
     const row: Record<string, unknown> = {
       trip_id: activeTripId,
       latitude: reading.latitude,
@@ -398,29 +560,23 @@ export default function MapPage() {
       const insertRow = { ...row, device_user_id: deviceUserId };
 
       if (typeof navigator !== "undefined" && !navigator.onLine) {
-        pendingGpsRef.current = [...pendingGpsRef.current, insertRow].slice(-100);
-        setError("You are offline. Fresh GPS positions are queued locally and will be retried while the trip remains active.");
+        queueGpsRow(insertRow);
+        setError("You are offline. Fresh GPS positions are queued locally and will be retried when connectivity returns.");
         return;
       }
 
       void client.from("vehicle_locations").insert(insertRow).then(({ error }) => {
         if (error) {
-          pendingGpsRef.current = [...pendingGpsRef.current, insertRow].slice(-100);
-          setError(`GPS update could not be shared: ${error.message}`);
+          queueGpsRow(insertRow);
+          setError(`GPS update could not be shared: ${error.message}. The position is queued for retry.`);
         }
       });
     });
 
-    setVehiclePosition([reading.latitude, reading.longitude]);
-    setTravelledRoute((existing) => {
-      const nextPoint: [number, number] = [reading.latitude, reading.longitude];
-      if (existing.length && haversine(existing[existing.length - 1], nextPoint) < 3) return existing;
-      return [...existing, nextPoint];
-    });
-  }, [gps.reading, gps.stale, trackingMode, activeTripId]);
+  }, [gps.reading, gps.stale, trackingMode, activeTripId, queueGpsRow]);
 
   useEffect(() => {
-    if (trackingMode !== "real" || !gps.reading || !selected || !destination) return;
+    if (trackingMode !== "real" || !gps.reading || !selected || !destination || (routeHazardAnalysis?.affectedHazards.length ?? 0) > 0) return;
 
     const point: [number, number] = [gps.reading.latitude, gps.reading.longitude];
     const plannedRoute = rerouteRoute.length > 1 ? rerouteRoute : selected.geometry;
@@ -429,6 +585,7 @@ export default function MapPage() {
 
     if (rawDistance <= accuracyAwareThreshold) {
       consecutiveOffRouteRef.current = 0;
+      hasReroutedRef.current = false;
       setDeviation({ distance: rawDistance, status: "On Path" });
       return;
     }
@@ -442,7 +599,8 @@ export default function MapPage() {
     void planRoute({ lat: point[0], lon: point[1] }, { lat: destination.lat, lon: destination.lon })
       .then((response) => {
         if (!response.alternatives.length) throw new Error("No real reroute was found.");
-        const reroute = response.alternatives[0];
+        const reroute = chooseSaferAlternative(response.alternatives, hazards);
+        if (!reroute) throw new Error("No usable real reroute was returned.");
         setRerouteRoute(reroute.geometry);
         setRerouteEvents((events) => [...events, `Real GPS reroute requested at ${point[0].toFixed(6)}, ${point[1].toFixed(6)} · deviation ${Math.round(rawDistance)} m`]);
         setRoutes((existing) => [reroute, ...existing]);
@@ -455,12 +613,14 @@ export default function MapPage() {
             metadata: { latitude: point[0], longitude: point[1], deviation_m: rawDistance, provider: response.provider, distance_m: reroute.distance_m, duration_s: reroute.duration_s },
           });
         }
+        consecutiveOffRouteRef.current = 0;
+        hasReroutedRef.current = false;
       })
       .catch((e) => {
         hasReroutedRef.current = false;
         setError(e instanceof Error ? e.message : "Real rerouting failed.");
       });
-  }, [trackingMode, gps.reading, selected, destination, rerouteRoute, activeTripId]);
+  }, [trackingMode, gps.reading, selected, destination, rerouteRoute, activeTripId, hazards, routeHazardAnalysis]);
 
   useEffect(() => {
     if (!supabaseClient || !viewingTripId) return;
@@ -537,7 +697,7 @@ export default function MapPage() {
 
         <div className="flex flex-wrap gap-2">
           <button onClick={() => { setTrackingMode("demo"); gps.stop(); setPlaying(false); }} className={`touch-btn rounded-xl border px-3 py-2 text-sm ${trackingMode === "demo" ? "border-cyan-400 bg-cyan-500/10" : "border-white/15"}`}>DEMO MODE</button>
-          <button onClick={() => { setTrackingMode("real"); setPlaying(false); }} className={`touch-btn rounded-xl border px-3 py-2 text-sm ${trackingMode === "real" ? "border-emerald-400 bg-emerald-500/10" : "border-white/15"}`}>REAL GPS MODE</button>
+          <button onClick={() => { setTrackingMode("real"); setPlaying(false); gps.start(); }} className={`touch-btn rounded-xl border px-3 py-2 text-sm ${trackingMode === "real" ? "border-emerald-400 bg-emerald-500/10" : "border-white/15"}`}>REAL GPS MODE</button>
           <button onClick={clearRoute} className="touch-btn rounded-xl border border-white/15 px-3 py-2 text-sm">Clear route</button>
         </div>
 
@@ -552,14 +712,15 @@ export default function MapPage() {
       </div>
 
       <div className="grid gap-4 xl:grid-cols-[2fr_360px]">
-        <div className="panel h-[58vh] min-h-[430px] p-2 md:h-[68vh]"><MapViewDynamic center={center} hazards={hazards} selectedRoute={selected} origin={origin ? [origin.lat, origin.lon] : null} destination={destination ? [destination.lat, destination.lon] : null} vehiclePosition={vehiclePosition} travelledRoute={travelledRoute} rerouteRoute={rerouteRoute} obstacles={obstacles} vehicleMode={trackingMode} vehicleStale={trackingMode === "real" && gps.stale} vehicleAccuracy={trackingMode === "real" ? gps.reading?.accuracy ?? null : null} onMapClick={(lat, lon) => { if (obstacleMode) setObstacles((items) => [...items, { id: crypto.randomUUID?.() || String(Date.now()), lat, lon, label: "DEMO obstacle" }]); }} /></div>
+        <div className="panel h-[58vh] min-h-[430px] p-2 md:h-[68vh]"><MapViewDynamic center={center} hazards={hazards} routeHazardIds={routeHazardAnalysis?.affectedHazards.map((hazard) => hazard.id) ?? []} selectedRoute={selected} origin={origin ? [origin.lat, origin.lon] : null} destination={destination ? [destination.lat, destination.lon] : null} vehiclePosition={vehiclePosition} travelledRoute={travelledRoute} rerouteRoute={rerouteRoute} obstacles={obstacles} vehicleMode={trackingMode} vehicleStale={trackingMode === "real" && gps.stale} vehicleAccuracy={trackingMode === "real" ? gps.reading?.accuracy ?? null : null} onMapClick={(lat, lon) => { if (obstacleMode) setObstacles((items) => [...items, { id: crypto.randomUUID?.() || String(Date.now()), lat, lon, label: "DEMO obstacle" }]); }} /></div>
 
         <aside className="space-y-3">
           {trackingMode === "real" ? (
             <div className="panel p-4">
               <h2 className="font-display text-lg">REAL GPS Monitoring</h2>
-              <p className="mt-1 text-xs text-slate-400">{gps.supported ? "Geolocation API available" : "Geolocation API unavailable"}</p>
+              <p className="mt-1 text-xs text-slate-400">{gps.supported ? `Geolocation available · permission ${geo.permission}` : "Geolocation API unavailable"}</p>
               <div className="mt-3 flex flex-wrap gap-2">
+                <button onClick={() => gps.start()} disabled={!gps.supported || gps.status === "requesting" || gps.status === "tracking"} className="touch-btn rounded-lg border border-emerald-300/30 px-3 py-2 text-sm disabled:opacity-40">{gps.status === "requesting" ? "Requesting GPS…" : gps.status === "tracking" ? "GPS active" : "Enable / Retry GPS"}</button>
                 <button onClick={startRealTrip} disabled={!selected || Boolean(activeTripId)} className="touch-btn rounded-lg bg-emerald-500 px-3 py-2 text-sm font-semibold text-slate-950 disabled:opacity-40">Start Trip + GPS</button>
                 <button onClick={stopRealTrip} disabled={!activeTripId && gps.status === "stopped"} className="touch-btn rounded-lg border border-red-300/30 px-3 py-2 text-sm">Stop Sharing</button>
               </div>
@@ -582,6 +743,12 @@ export default function MapPage() {
             </div>
           ) : null}
 
+          {selected && trackingMode !== "real" ? <p className="rounded-lg border border-amber-400/20 bg-amber-500/10 p-3 text-xs text-amber-200">Live GPS is required for automatic route-hazard detection. Demo movement is not used as vehicle GPS.</p> : null}
+          {selected && trackingMode === "real" && (!gps.reading || gps.stale) ? <p className="rounded-lg border border-amber-400/20 bg-amber-500/10 p-3 text-xs text-amber-200">No fresh GPS fix: route hazard checks and automatic replanning are paused.</p> : null}
+          {invalidHazardCount ? <p className="rounded-lg border border-amber-400/20 bg-amber-500/10 p-3 text-xs text-amber-200">{invalidHazardCount} malformed hazard record(s) were excluded from the map and route analysis.</p> : null}
+          {isHazardReplanning ? <p role="status" className="rounded-lg border border-cyan-400/20 bg-cyan-500/10 p-3 text-xs text-cyan-200">A reported hazard is ahead on this route. Requesting safer alternatives from your live GPS position…</p> : null}
+          {routeChangeNotice ? <p role="alert" className="rounded-lg border border-red-400/30 bg-red-500/10 p-3 text-sm text-red-100">{routeChangeNotice}</p> : null}
+
           <div className="panel p-4">
             <h2 className="font-display text-lg">Simulation vehicle <span className="text-xs text-cyan-300">DEMO</span></h2>
             <div className="mt-3 flex flex-wrap gap-2"><button onClick={() => selected && setPlaying(true)} disabled={!selected || playing} className="touch-btn rounded-lg bg-accent-500 px-3 py-2 text-sm font-semibold text-slate-950 disabled:opacity-40">Start / Resume</button><button onClick={() => setPlaying(false)} className="touch-btn rounded-lg border border-white/15 px-3 py-2 text-sm">Pause</button><button onClick={resetSimulation} className="touch-btn rounded-lg border border-white/15 px-3 py-2 text-sm">Reset</button><button onClick={replay} disabled={!selected} className="touch-btn rounded-lg border border-white/15 px-3 py-2 text-sm disabled:opacity-40">Replay</button></div>
@@ -590,7 +757,7 @@ export default function MapPage() {
             <div className="mt-3 grid grid-cols-2 gap-2 text-xs"><div className="rounded-lg bg-slate-900 p-2"><span className="text-slate-400">Progress</span><b className="block">{progress.toFixed(1)}%</b></div><div className="rounded-lg bg-slate-900 p-2"><span className="text-slate-400">Route status</span><b className={deviation.status === "On Path" ? "block text-emerald-300" : "block text-red-300"}>{deviation.status}</b></div><div className="rounded-lg bg-slate-900 p-2"><span className="text-slate-400">Deviation</span><b className="block">{Math.round(deviation.distance)} m</b></div><div className="rounded-lg bg-slate-900 p-2"><span className="text-slate-400">Speed</span><b className="block">DEMO</b></div></div>
           </div>
 
-          <div className="panel p-4"><h2 className="font-display text-lg">Route alternatives</h2>{routes.length === 0 ? <p className="mt-2 text-sm text-slate-400">No route selected.</p> : null}<div className="mt-2 max-h-44 space-y-2 overflow-auto">{routes.map((route, index) => <button key={index} onClick={() => setSelected(route)} className={`w-full rounded-xl border p-3 text-left text-sm ${selected === route ? "border-cyan-400 bg-cyan-500/10" : "border-white/10"}`}><b>Option {index + 1}</b><br /><span className="text-xs text-slate-300">{formatDistance(route.distance_m)} · {formatDuration(route.duration_s)}</span><br /><span className="text-xs text-amber-300">Risk {route.risk_score.toFixed(1)} · {route.risk_summary.hazard_count_near_route} nearby hazards</span></button>)}</div></div>
+          <div className="panel p-4"><h2 className="font-display text-lg">Route alternatives</h2>{routes.length === 0 ? <p className="mt-2 text-sm text-slate-400">No route selected.</p> : null}<div className="mt-2 max-h-44 space-y-2 overflow-auto">{routes.map((route, index) => <button key={index} onClick={() => { setSelected(route); setRerouteRoute([]); setRouteChangeNotice(""); hazardReplanKeyRef.current = ""; }} className={`w-full rounded-xl border p-3 text-left text-sm ${selected === route ? "border-cyan-400 bg-cyan-500/10" : "border-white/10"}`}><b>Option {index + 1}</b><br /><span className="text-xs text-slate-300">{formatDistance(route.distance_m)} · {formatDuration(route.duration_s)}</span><br /><span className="text-xs text-amber-300">Risk {route.risk_score.toFixed(1)} · {route.risk_summary.hazard_count_near_route} nearby hazards</span></button>)}</div></div>
 
           <div className="panel p-4"><h2 className="font-display text-lg">Reroute events</h2>{rerouteEvents.length ? rerouteEvents.map((event, index) => <p key={index} className="mt-2 rounded-lg border border-orange-400/20 bg-orange-500/10 p-2 text-xs text-orange-200">{event}</p>) : <p className="mt-2 text-sm text-slate-400">No rerouting event.</p>}</div>
 
