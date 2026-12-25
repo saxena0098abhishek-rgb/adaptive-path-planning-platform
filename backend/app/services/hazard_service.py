@@ -15,23 +15,9 @@ DUPLICATE_RADIUS_M = 30
 DUPLICATE_WINDOW_H = 2
 
 
-def create_hazard(db: Session, payload: HazardCreate, photo_path: str | None = None) -> HazardReport:
-    recent_cutoff = datetime.now(timezone.utc) - timedelta(hours=DUPLICATE_WINDOW_H)
-    candidates = db.scalars(
-        select(HazardReport).where(
-            and_(
-                HazardReport.category == payload.category,
-                HazardReport.created_at >= recent_cutoff,
-                HazardReport.status != "rejected",
-            )
-        )
-    ).all()
-
-    duplicate_of = None
-    for c in candidates:
-        if haversine_m(payload.latitude, payload.longitude, c.latitude, c.longitude) <= DUPLICATE_RADIUS_M:
-            duplicate_of = c.id
-            break
+def create_hazard(db: Session, payload: HazardCreate, photo_path: str | None = None, source: str = "user") -> HazardReport:
+    duplicate = find_duplicate_hazard(db, payload)
+    duplicate_of = duplicate.id if duplicate else None
 
     hazard = HazardReport(
         category=payload.category,
@@ -40,12 +26,33 @@ def create_hazard(db: Session, payload: HazardCreate, photo_path: str | None = N
         longitude=payload.longitude,
         description=payload.description,
         photo_path=photo_path,
+        source=source,
         duplicate_of_id=duplicate_of,
     )
     db.add(hazard)
     db.commit()
     db.refresh(hazard)
     return hazard
+
+
+def find_duplicate_hazard(db: Session, payload: HazardCreate) -> HazardReport | None:
+    recent_cutoff = datetime.now(timezone.utc) - timedelta(hours=DUPLICATE_WINDOW_H)
+    query = (
+        select(HazardReport)
+        .where(
+            and_(
+                HazardReport.category == payload.category,
+                HazardReport.created_at >= recent_cutoff,
+                HazardReport.status != "rejected",
+            )
+        )
+        .order_by(desc(HazardReport.created_at))
+    )
+    candidates = db.scalars(query).all()
+    for c in candidates:
+        if haversine_m(payload.latitude, payload.longitude, c.latitude, c.longitude) <= DUPLICATE_RADIUS_M:
+            return c
+    return None
 
 
 def list_hazards(

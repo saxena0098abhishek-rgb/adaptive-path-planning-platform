@@ -30,7 +30,26 @@ def test_duplicate_detection(client):
 
     second = client.post(
         "/api/v1/hazards",
-        data={"category": "pothole", "severity": 2, "latitude": 12.00008, "longitude": 77.00008},
+        data={"category": "pothole", "severity": 2, "latitude": 12.00008, "longitude": 77.00008, "reject_duplicates": "false"},
     )
     assert second.status_code == 201
     assert second.json()["duplicate_of_id"] == first.json()["id"]
+
+
+def test_duplicate_report_can_be_rejected(client):
+    first = client.post(
+        "/api/v1/hazards",
+        data={"category": "pothole", "severity": 3, "latitude": 12.0, "longitude": 77.0},
+    )
+    assert first.status_code == 201
+
+    duplicate = client.post(
+        "/api/v1/hazards",
+        data={
+            "category": "pothole",
+            "severity": 2,
+            "latitude": 12.00008,
+            "longitude": 77.00008,
+        },
+    )
+    assert duplicate.status_code == 409

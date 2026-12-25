@@ -5,7 +5,7 @@ from typing import Any
 
 import httpx
 import polyline
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
@@ -15,11 +15,16 @@ from app.services.geo import min_distance_to_polyline
 CATEGORY_WEIGHTS: dict[str, float] = {
     "pothole": 1.5,
     "open_manhole": 2.0,
+    "open_manholes": 2.0,
     "broken_road": 1.6,
+    "broken_edges": 1.6,
     "road_crack": 1.0,
+    "crack": 1.0,
     "waterlogging": 1.2,
+    "waterlogged_road": 1.2,
     "speed_breaker": 0.6,
     "road_construction": 1.4,
+    "construction_zone": 1.4,
     "debris": 1.3,
     "accident": 2.0,
     "cattle_or_animals": 1.8,
@@ -91,7 +96,10 @@ def _freshness_factor(created_at: datetime) -> float:
 def assess_route_risk(db: Session, route_points: list[list[float]], distance_m: float, duration_s: float) -> dict[str, Any]:
     try:
         hazards = db.scalars(
-            select(HazardReport).where(HazardReport.status.in_(["pending_verification", "verified", "resolved", "expired"]))
+            select(HazardReport).where(
+                HazardReport.status.in_(["pending_verification", "verified", "resolved", "expired"]),
+                or_(HazardReport.source != "camera_detection", HazardReport.status == "verified"),
+            )
         ).all()
     except Exception:
         hazards = []

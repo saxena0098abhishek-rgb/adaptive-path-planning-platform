@@ -25,14 +25,14 @@ const vehicleIcon = new L.DivIcon({
 
 export type MapObstacle = { id: string; lat: number; lon: number; label: string };
 
-function FitRoute({ points, origin, destination }: { points: [number, number][]; origin?: [number, number] | null; destination?: [number, number] | null }) {
+function FitRoute({ points, alternatePoints, origin, destination }: { points: [number, number][]; alternatePoints: [number, number][]; origin?: [number, number] | null; destination?: [number, number] | null }) {
   const map = useMap();
   useEffect(() => {
-    const all = [...points];
+    const all = [...points, ...alternatePoints];
     if (origin) all.push(origin);
     if (destination) all.push(destination);
     if (all.length > 1) map.fitBounds(L.latLngBounds(all), { padding: [36, 36], maxZoom: 12 });
-  }, [map, points, origin, destination]);
+  }, [map, points, alternatePoints, origin, destination]);
   return null;
 }
 
@@ -58,6 +58,7 @@ function UpdateCenter({ center }: { center: [number, number] }) {
 type Props = {
   center: [number, number];
   hazards: Hazard[];
+  routeHazardIds?: number[];
   selectedRoute?: RouteAlternative | null;
   origin?: [number, number] | null;
   destination?: [number, number] | null;
@@ -71,26 +72,27 @@ type Props = {
   onMapClick?: (lat: number, lon: number) => void;
 };
 
-export function MapView({ center, hazards, selectedRoute, origin, destination, vehiclePosition, travelledRoute = [], rerouteRoute = [], obstacles = [], vehicleMode = "demo", vehicleStale = false, vehicleAccuracy = null, onMapClick }: Props) {
+export function MapView({ center, hazards, routeHazardIds = [], selectedRoute, origin, destination, vehiclePosition, travelledRoute = [], rerouteRoute = [], obstacles = [], vehicleMode = "demo", vehicleStale = false, vehicleAccuracy = null, onMapClick }: Props) {
   const hazardRings = useMemo(() => hazards.slice(0, 120), [hazards]);
+  const routeHazardSet = useMemo(() => new Set(routeHazardIds), [routeHazardIds]);
   const routePoints = selectedRoute ? selectedRoute.geometry : [];
 
   return (
     <MapContainer center={center} zoom={5} minZoom={4} maxZoom={18} className="h-full w-full rounded-2xl" scrollWheelZoom>
       <TileLayer attribution="&copy; OpenStreetMap contributors" url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png" />
       <MapClick onClick={onMapClick} />
-      <FitRoute points={routePoints} origin={origin} destination={destination} />
+      <FitRoute points={routePoints} alternatePoints={rerouteRoute} origin={origin} destination={destination} />
       <FollowPosition position={vehiclePosition} mode={vehicleMode} />
       <UpdateCenter center={center} />
 
       {hazards.map((hazard) => (
         <Marker key={hazard.id} position={[hazard.latitude, hazard.longitude]} icon={markerIcon}>
-          <Popup><b>{hazard.category.replaceAll("_", " ")}</b><br />Severity {hazard.severity}/5 · {hazard.status}</Popup>
+          <Popup><b>{hazard.category.replaceAll("_", " ")}</b><br />Severity {hazard.severity}/5 · {hazard.status}{routeHazardSet.has(hazard.id) ? <><br /><strong>Reported hazard ahead on your route</strong></> : null}</Popup>
         </Marker>
       ))}
 
       {hazardRings.map((hazard) => (
-        <Circle key={`circle-${hazard.id}`} center={[hazard.latitude, hazard.longitude]} radius={Math.max(8, hazard.severity * 18)} pathOptions={{ color: "#f59e0b", weight: 1, fillOpacity: 0.16 }} />
+        <Circle key={`circle-${hazard.id}`} center={[hazard.latitude, hazard.longitude]} radius={Math.max(8, hazard.severity * 18)} pathOptions={{ color: routeHazardSet.has(hazard.id) ? "#ef4444" : "#f59e0b", weight: routeHazardSet.has(hazard.id) ? 3 : 1, fillOpacity: routeHazardSet.has(hazard.id) ? 0.3 : 0.16 }} />
       ))}
 
       {obstacles.map((obstacle) => (

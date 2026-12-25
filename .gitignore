@@ -1,24 +1,68 @@
-# Node
+.env
+.env.local
+.env.*
+!.env.example
+/datasets/
+**/datasets/
+**/dataset/
+**/training_data/
+**/training-data/
+!**/.env.example
+
+# Credentials and local configuration
+*.pem
+*.key
+*.p12
+*.pfx
+secrets.*
+credentials.*
+
+# Python environments, bytecode, and test caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# JavaScript dependencies, build output, and test artifacts
 node_modules/
 .next/
 out/
+dist/
+build/
+coverage/
+test-results/
+playwright-report/
+*.tsbuildinfo
 
-# Python
-__pycache__/
-*.pyc
-.venv/
-.pytest_cache/
-.mypy_cache/
+# Local databases, uploads, generated runs, and model weights
+*.db
+*.sqlite
+*.sqlite3
+/backend/uploads/*
+!/backend/uploads/.gitkeep
+/runs/
+*.pt
+*.pth
+*.onnx
+*.h5
+*.tflite
+*.engine
+*.safetensors
 
-# Env
-.env
-.env.*
-!.env.example
-
-# Uploads
-backend/uploads/*
-!backend/uploads/.gitkeep
-
-# OS
-.DS_Store
-Thumbs.db
+# Dataset/export archives and tabular data
+*.csv
+*.zip
+*.7z
+*.rar
+*.tar
+*.tar.gz
+*.tgz
+*.parquet
+*.npy
+*.npz
+*.jsonl

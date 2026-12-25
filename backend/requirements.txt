@@ -16,3 +16,4 @@ pytest-asyncio==1.2.0
 pytest-cov==7.0.0
 polyline==2.0.3
 orjson==3.11.4
+ultralytics==8.3.240
